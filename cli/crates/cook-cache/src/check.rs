@@ -1138,11 +1138,7 @@ pub fn cold_probe(
     discovered_inputs: Option<&cook_contracts::DiscoveredInputs>,
     may_load_modules: bool,
 ) -> Option<ColdProbe> {
-    if output_paths.is_empty()
-        || discovered_inputs.is_some()
-        || may_load_modules
-        || !caller_list_is_fixed(ctx.declared_outputs, None)
-    {
+    if !probed_by_one_key(ctx, output_paths, discovered_inputs, may_load_modules) {
         return None;
     }
     let cloud_key = unit_cloud_key(ctx, command_hash, env_contribution, seal_contribution, sorted_input_content_hashes);
@@ -1152,6 +1148,93 @@ pub fn cold_probe(
         .map(|(i, p)| crate::cas_backend::artifact_key(&cloud_key, i as u32, p))
         .collect();
     Some(ColdProbe { cloud_key, artifact_keys })
+}
+
+/// Whether `fetch_by_key` probes this unit by exactly one candidate key: outputs
+/// given, no discovered inputs, no module loading, every declared output a literal.
+fn probed_by_one_key(
+    ctx: &RestoreCtx,
+    output_paths: &[&str],
+    discovered_inputs: Option<&cook_contracts::DiscoveredInputs>,
+    may_load_modules: bool,
+) -> bool {
+    !output_paths.is_empty()
+        && discovered_inputs.is_none()
+        && !may_load_modules
+        && caller_list_is_fixed(ctx.declared_outputs, None)
+}
+
+/// A shared manifest hit that carries output hashes: enough for a dependent to
+/// compose its own key without the artifacts being downloaded.
+pub struct ManifestHit {
+    pub cloud_key: crate::cas_backend::CloudKey,
+    pub restore_list: Vec<String>,
+    /// xxh3 content hash of each restore-list path, aligned with `restore_list`.
+    pub output_hashes: Vec<u64>,
+    pub observation: Option<cook_contracts::cache::observation::Observation>,
+}
+
+/// Why [`manifest_hit`] has no hit.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ManifestMiss {
+    /// The store answered that no manifest exists under this key, so a normal
+    /// `fetch_by_key` would read the same absence again.
+    Absent(crate::cas_backend::CloudKey),
+    /// Anything else: not a one-key unit, a backend error, a forged manifest,
+    /// or one lacking a hash. Nothing is learned about the store.
+    Unusable,
+}
+
+/// One `get_manifest`, no artifact reads. A hit only for a unit probed by one
+/// key ([`cold_probe`]'s eligibility) whose manifest is present, passes the
+/// forgery check ([`manifest_outputs`]) and records a hash for every path it
+/// would restore. Every miss is safe: the caller takes the ordinary
+/// [`fetch_by_key`]. [`ManifestMiss::Absent`] only for a definite `Ok(None)`;
+/// a backend error is [`ManifestMiss::Unusable`], as are a unit with no
+/// outputs, discovered inputs, module loading or a pattern output (several
+/// candidate keys, or an unfixed list), a forged manifest, and a manifest from
+/// before hashes were recorded (or one listing an empty dir) that lacks a hash
+/// for a restore path. Extra `output_hashes` entries are ignored.
+#[allow(clippy::too_many_arguments)]
+pub fn manifest_hit(
+    ctx: &RestoreCtx,
+    command_hash: u64,
+    env_contribution: u64,
+    seal_contribution: u64,
+    sorted_input_content_hashes: &[u64],
+    output_paths: &[&str],
+    discovered_inputs: Option<&cook_contracts::DiscoveredInputs>,
+    may_load_modules: bool,
+) -> Result<ManifestHit, ManifestMiss> {
+    if !probed_by_one_key(ctx, output_paths, discovered_inputs, may_load_modules) {
+        return Err(ManifestMiss::Unusable);
+    }
+    let cloud_key = unit_cloud_key(ctx, command_hash, env_contribution, seal_contribution, sorted_input_content_hashes);
+    let m = match ctx.backend.get_manifest(&cloud_key) {
+        Ok(Some(m)) => m,
+        Ok(None) => return Err(ManifestMiss::Absent(cloud_key)),
+        Err(_) => return Err(ManifestMiss::Unusable),
+    };
+    let unusable = || ManifestMiss::Unusable;
+    let restore_list = manifest_outputs(&cloud_key, &m, None, ctx.declared_outputs).ok_or_else(unusable)?;
+    let output_hashes = restore_list
+        .iter()
+        .map(|p| m.output_hashes.get(p).copied())
+        .collect::<Option<Vec<u64>>>()
+        .ok_or_else(unusable)?;
+    Ok(ManifestHit { cloud_key, restore_list, output_hashes, observation: m.observation })
+}
+
+/// Restore a [`ManifestHit`]'s outputs and check each against its recorded
+/// hash. `false` on any failure, leaving whatever was already written: the
+/// caller falls back to a normal fetch or rebuild, which overwrites it.
+pub fn restore_manifest_hit(ctx: &RestoreCtx, hit: &ManifestHit, working_dir: &Path) -> bool {
+    restore_all(ctx, &hit.cloud_key, &hit.restore_list, working_dir)
+        && hit
+            .restore_list
+            .iter()
+            .zip(&hit.output_hashes)
+            .all(|(p, h)| hash_file(&working_dir.join(p)) == Some(*h))
 }
 
 /// Whether the caller's own output list is the whole restore list when no
@@ -1242,14 +1325,20 @@ fn restore_all(
 /// Hash each declared input path's on-disk content, sorted ascending. Returns
 /// None if any declared input is missing (the unit cannot be a clean hit).
 pub fn hash_input_paths(input_paths: &[&str], working_dir: &std::path::Path) -> Option<Vec<u64>> {
-    let mut hashes = Vec::with_capacity(input_paths.len());
-    for p in input_paths {
-        let abs = working_dir.join(p);
-        match hash_file(&abs) {
-            Some(h) => hashes.push(h),
-            None => return None,
-        }
-    }
+    hash_input_paths_with(input_paths, working_dir, |_| None)
+}
+
+/// [`hash_input_paths`] where `predicted` may supply a path's hash (an upstream
+/// output not on disk yet); the disk is read only for paths it declines.
+pub fn hash_input_paths_with(
+    input_paths: &[&str],
+    working_dir: &std::path::Path,
+    predicted: impl Fn(&str) -> Option<u64>,
+) -> Option<Vec<u64>> {
+    let mut hashes = input_paths
+        .iter()
+        .map(|p| predicted(p).or_else(|| hash_file(&working_dir.join(p))))
+        .collect::<Option<Vec<u64>>>()?;
     hashes.sort();
     Some(hashes)
 }

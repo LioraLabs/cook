@@ -107,6 +107,7 @@ fn put_determinant_manifest(
         env_contribution: ENV_CONTRIB,
         seal_contribution: SEAL_CONTRIB,
         inputs: Default::default(),
+        output_hashes: Default::default(),
         output_paths,
         empty_dir_outputs: Vec::new(),
         consulted_env: Default::default(),

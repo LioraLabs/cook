@@ -137,6 +137,7 @@ fn seed_backend(backend: &LocalBackend, dep_h_bytes: &[u8]) {
                 env_contribution: ENV_CONTRIB,
                 seal_contribution: SEAL_CONTRIB,
                 inputs: Default::default(),
+                output_hashes: Default::default(),
                 output_paths: vec!["build/main.o".to_string()],
                 empty_dir_outputs: vec![],
                 consulted_env: Default::default(),

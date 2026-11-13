@@ -647,6 +647,7 @@ fn manifest_json(key_hex: &str) -> String {
         env_contribution: 2,
         seal_contribution: 3,
         inputs: Default::default(),
+        output_hashes: Default::default(),
         output_paths: vec![],
         empty_dir_outputs: vec![],
         consulted_env: Default::default(),

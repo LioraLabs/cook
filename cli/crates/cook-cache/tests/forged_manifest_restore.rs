@@ -118,6 +118,7 @@ fn manifest(k: &[u8; 32], output_paths: Vec<String>, empty_dir_outputs: Vec<Stri
         env_contribution: 2,
         seal_contribution: 3,
         inputs: Default::default(),
+        output_hashes: Default::default(),
         output_paths,
         empty_dir_outputs,
         consulted_env: Default::default(),

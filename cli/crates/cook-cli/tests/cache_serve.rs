@@ -1051,3 +1051,42 @@ fn a_run_whose_hits_the_store_served_sends_no_backfill_query() {
     let log = stop(served, log);
     assert!(lines_containing(&log, "batch_query").is_empty(), "nothing to backfill, nothing asked:\n{log}");
 }
+
+#[test]
+fn a_fresh_checkout_reads_every_manifest_before_any_artifact_and_a_second_build_reads_none() {
+    const COOKFILE: &str = "recipe build\n    gather \"src/*.s\"\n    cook \"out/$<in.stem>.o\" { cp $<in> $<out> }\n    cook \"out/game.bin\" { cat $<in> > $<out> }\n";
+    let tmp = TempDir::new().unwrap();
+    let store = tmp.path().join("store");
+    let sources = |wd: &std::path::Path| {
+        for (n, body) in [("a", "one\n"), ("b", "two\n"), ("c", "three\n")] {
+            std::fs::write(wd.join(format!("src/{n}.s")), body).unwrap();
+        }
+    };
+    // One server per phase (same store), so each phase's request log stands alone.
+    let phase = |wd: &std::path::Path| {
+        let (served, addr, log) = start(&tmp);
+        let cfg = wd.join(".cook/cloud.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        let old = text.split("endpoint = \"http://").nth(1).unwrap().split('"').next().unwrap().to_string();
+        std::fs::write(&cfg, text.replace(&old, &addr)).unwrap();
+        run_in(&tmp, wd, &["build"]);
+        stop(served, log)
+    };
+    let a = checkout(&tmp, "a", "127.0.0.1:1", COOKFILE, true);
+    sources(&a);
+    phase(&a);
+    assert!(!manifests_in(&store).is_empty(), "A published");
+
+    let b = checkout(&tmp, "b", "127.0.0.1:1", COOKFILE, true);
+    sources(&b);
+    let warm = phase(&b);
+    let at = |log: &str, needle: &str| -> Vec<usize> {
+        log.lines().enumerate().filter(|(_, l)| l.contains(needle)).map(|(i, _)| i).collect()
+    };
+    let (manifests, artifacts) = (at(&warm, "GET /v1/manifests/"), at(&warm, "GET /v1/artifacts/"));
+    assert_eq!((manifests.len(), artifacts.len()), (4, 4), "one read per unit and per output:\n{warm}");
+    assert!(manifests.iter().max() < artifacts.iter().min(), "manifests all precede artifacts:\n{warm}");
+
+    let second = phase(&b);
+    assert!(at(&second, "GET /v1/manifests/").is_empty() && at(&second, "GET /v1/artifacts/").is_empty(), "served locally:\n{second}");
+}

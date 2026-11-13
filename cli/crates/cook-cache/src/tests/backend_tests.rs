@@ -691,6 +691,7 @@ fn sample_manifest() -> DeterminantManifest {
         env_contribution: 0x2222,
         seal_contribution: 0x3333,
         inputs,
+        output_hashes: Default::default(),
         output_paths: vec!["build/a.o".into()],
         empty_dir_outputs: Vec::new(),
         consulted_env: env,
