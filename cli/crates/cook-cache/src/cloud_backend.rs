@@ -40,6 +40,10 @@ use crate::backend::{
     DeterminantManifest,
 };
 
+/// The number of shared-store requests a publish runs at once, and the idle
+/// connections the client keeps per host so they are reused.
+pub const MAX_IN_FLIGHT: usize = 8;
+
 /// Sync HTTP client implementing `CacheBackend` against a remote artifact
 /// server (Cook Cloud). Constructed once per build; thread-safe via
 /// `ureq::Agent`'s internal pool.
@@ -67,6 +71,8 @@ impl CloudBackend {
         let endpoint = endpoint.trim_end_matches('/').to_string();
         let client = ureq::AgentBuilder::new()
             .timeout(config.timeout)
+            .max_idle_connections(MAX_IN_FLIGHT)
+            .max_idle_connections_per_host(MAX_IN_FLIGHT)
             .build();
         Self {
             endpoint,

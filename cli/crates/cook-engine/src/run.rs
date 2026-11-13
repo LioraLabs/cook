@@ -167,8 +167,9 @@ where
     // builds several (register, run), and a serve loop runs many times. The
     // build goes on: a failed lookup is a miss and a failed upload is dropped,
     // so the wording promises no more than that. `e` carries the status and
-    // server body, never the token.
-    if let Err(e) = cache_ctx.backend.health() {
+    // server body, never the token. `[cloud] health_check = false` skips it.
+    let health = cache_ctx.cloud_config.cloud.health_check.then(|| cache_ctx.backend.health());
+    if let Some(Err(e)) = health {
         tracing::warn!(
             "cache store unavailable ({e}); building anyway: lookups that fail are misses, uploads that fail are dropped"
         );

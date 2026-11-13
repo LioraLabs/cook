@@ -769,7 +769,9 @@ pub fn execute_dag(
     /// Outcome of the per-node cache check (COOK-162).
     enum CacheDecision {
         /// Served from cache (local hit, drift-restore, or cold fetch-by-key). Skip execution.
-        Hit,
+        /// `shared`: the store served it with its observation, so it holds the entry
+        /// and the backfill need not ask.
+        Hit { shared: bool },
         /// Not in cache; dispatch the unit normally. Carries the warm re-run
         /// attribution (COOK-276): which determinant changed since the unit's
         /// previous record, rendered as a one-line cause fragment — `None` for
@@ -880,7 +882,7 @@ pub fn execute_dag(
             if let Some(updated_entry) = updated {
                 cm.update_step(&meta.recipe_name, &meta.cache_key, updated_entry);
             }
-            return CacheDecision::Hit;
+            return CacheDecision::Hit { shared: false };
         }
         let cause = match &result {
             RebuildResult::Rebuild(reason) => reason
@@ -964,7 +966,7 @@ pub fn execute_dag(
                         observed: Some(observation),
                     },
                 );
-                return CacheDecision::Hit;
+                return CacheDecision::Hit { shared: true };
             }
         }
         if meta.sharing.is_pinned() {
@@ -1104,7 +1106,7 @@ pub fn execute_dag(
             if let Some(updated_entry) = updated {
                 cm.update_step(&meta.recipe_name, &meta.cache_key, updated_entry);
             }
-            return CacheDecision::Hit;
+            return CacheDecision::Hit { shared: false };
         }
         // RebuildResult::Rebuild — a local miss (includes a cold entry == None).
         // COOK-276: name the changed determinant. NoCacheEntry normally means
@@ -1146,6 +1148,9 @@ pub fn execute_dag(
             meta.discovered_inputs.as_ref(),
             work_node.payload.as_ref().is_some_and(WorkPayload::evaluates_lua),
         ) {
+            // Without a manifest observation the store may lack the observation
+            // artifact, so the backfill still asks.
+            let shared = outcome.observation.is_some();
             let restored: std::collections::BTreeSet<&str> =
                 outcome.restored_outputs.iter().map(|s| s.as_str()).collect();
             // COOK-278: a fetch hit must be byte-identical to a fresh build.
@@ -1234,7 +1239,7 @@ pub fn execute_dag(
                     },
                 );
             }
-            CacheDecision::Hit
+            CacheDecision::Hit { shared }
         } else if meta.sharing.is_pinned() {
             // Fetch-only unit absent from BOTH the local index and the shared
             // store: a hard error. The caller MUST NOT dispatch it.
@@ -1524,8 +1529,10 @@ pub fn execute_dag(
                         )
                     };
                     let (served, cause) = match decision {
-                        CacheDecision::Hit => {
-                        note_backfill(backfill, id, work_node, cache_ctx);
+                        CacheDecision::Hit { shared } => {
+                        if !shared {
+                            note_backfill(backfill, id, work_node, cache_ctx);
+                        }
                         (true, None)
                     }
                         // An observing unit is never served from the shared
@@ -1984,8 +1991,10 @@ pub fn execute_dag(
                     cache_ctx,
                     &pool.probe_value_store(),
                 ) {
-                    CacheDecision::Hit => {
-                        note_backfill(backfill, id, work_node, cache_ctx);
+                    CacheDecision::Hit { shared } => {
+                        if !shared {
+                            note_backfill(backfill, id, work_node, cache_ctx);
+                        }
                         ensure_recipe_started(trackers, &work_node.recipe_name, event_tx);
                         if cache_ctx.replay_logs {
                             if let (Some(meta), Some(cm)) = (
@@ -2121,6 +2130,8 @@ pub fn execute_dag(
     let mut interactive_queue: Vec<usize> = Vec::new();
     let mut backfill_ids: Vec<usize> = Vec::new();
     let mut finished: usize = 0;
+    // Results already drained from `rx` and published, not yet handled.
+    let mut drained: std::collections::VecDeque<cook_execute::WorkResult> = Default::default();
 
     // ----- Seed: initial ready nodes -----
     let initial = dag.initial_ready();
@@ -2731,7 +2742,40 @@ pub fn execute_dag(
         }
 
         // Wait for pool results.
-        let result = rx.recv().expect("worker channel closed unexpectedly");
+        if drained.is_empty() {
+            drained.push_back(rx.recv().expect("worker channel closed unexpectedly"));
+            while let Ok(r) = rx.try_recv() {
+                drained.push_back(r);
+            }
+            // Publish the whole batch concurrently before any result is handled:
+            // no unit's upload is in flight once its dependents are released.
+            let batch: Vec<&cook_execute::WorkResult> = drained
+                .iter()
+                .filter(|r| {
+                    let n = dag.node(r.id).payload();
+                    r.success && n.cache_meta.is_some() && cache_managers.contains_key(&n.recipe_name)
+                })
+                .collect();
+            for_each_bounded(&batch, |result| {
+                let work_node = dag.node(result.id).payload();
+                let (Some(meta), Some(cm)) = (&work_node.cache_meta, cache_managers.get(&work_node.recipe_name)) else {
+                    return;
+                };
+                publish_completion(
+                    work_node,
+                    cm,
+                    meta,
+                    &work_node.working_dir,
+                    result.duration,
+                    &result.output_lines,
+                    &pool.probe_value_store().for_recipe(&work_node.recipe_name),
+                    &cache_ctx,
+                    published,
+                    &result.module_inputs,
+                );
+            });
+        }
+        let result = drained.pop_front().expect("drained is non-empty");
         pending -= 1;
         finished += 1;
 
@@ -2801,26 +2845,6 @@ pub fn execute_dag(
                     cache_key: node_cache_key(work_node),
                 },
             );
-
-            // Update cache entry if this node has cache metadata
-            // (C1: single-source publish path).
-            if let Some(meta) = &dag.node(result.id).payload().cache_meta {
-                if let Some(cm) = cache_managers.get(&dag.node(result.id).payload().recipe_name) {
-                    let working_dir = dag.node(result.id).payload().working_dir.clone();
-                    publish_completion(
-                        work_node,
-                        cm,
-                        meta,
-                        &working_dir,
-                        result.duration,
-                        &result.output_lines,
-                        &pool.probe_value_store().for_recipe(&work_node.recipe_name),
-                        &cache_ctx,
-                        published,
-                        &result.module_inputs,
-                    );
-                }
-            }
 
             finish_recipe_node(&mut recipe_trackers, &recipe_name, false, false, &event_tx);
 
@@ -3157,6 +3181,36 @@ pub struct Published {
     pub failed: std::sync::Arc<cook_cache::cache_ctx::FailedPuts>,
     /// Whether the run has already said a recipe cache would not save.
     pub flush_warned: std::sync::atomic::AtomicBool,
+    /// Caps the shared-store requests of the whole publish (batch, in-unit and backfill alike).
+    pub(crate) gate: RequestGate,
+}
+
+/// Counts requests in flight; `enter` blocks while `MAX_IN_FLIGHT` are running. Leaf jobs only,
+/// so a thread never holds a permit while waiting for another.
+#[derive(Default)]
+pub(crate) struct RequestGate {
+    running: std::sync::Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+struct Permit<'a>(&'a RequestGate);
+
+impl RequestGate {
+    fn enter(&self) -> Permit<'_> {
+        let mut n = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= cook_cache::cloud_backend::MAX_IN_FLIGHT {
+            n = self.freed.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        Permit(self)
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.running.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.freed.notify_one();
+    }
 }
 
 /// Single-source completion, shared by both completion sites (the restored /
@@ -3411,6 +3465,7 @@ fn backfill_shared(
             return;
         }
     };
+    let mut ready = Vec::new();
     for (node, meta, entry, seal, key, probes) in found {
         if present.contains(&key) {
             continue;
@@ -3444,8 +3499,30 @@ fn backfill_shared(
         }
         let observed = entry.observed.as_ref().expect("filtered above");
         let log = cook_contracts::cache::observation::OutputLog::new(vec![], observed.log_bytes());
-        upload_completion(node, meta, &entry, &log, wd, seal, &judged, &outputs, &empty_dirs, &probes, cache_ctx, published);
+        ready.push((node, meta, entry, log, seal, judged, outputs, empty_dirs, probes));
     }
+    for_each_bounded(&ready, |(node, meta, entry, log, seal, judged, outputs, empty_dirs, probes)| {
+        upload_completion(node, meta, entry, log, &node.working_dir, *seal, judged, outputs, empty_dirs, probes, cache_ctx, published);
+    });
+}
+
+/// Runs `f` over `items` on at most `MAX_IN_FLIGHT` threads and returns when all are done.
+/// Nested uses multiply threads, not requests: those are capped by `Published::gate`.
+fn for_each_bounded<T: Sync>(items: &[T], f: impl Fn(&T) + Sync) {
+    if items.len() <= 1 {
+        items.iter().for_each(f);
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..items.len().min(cook_cache::cloud_backend::MAX_IN_FLIGHT) {
+            s.spawn(|| {
+                while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    f(item);
+                }
+            });
+        }
+    });
 }
 
 /// The empty directories under a unit's `dir/` outputs, sorted and deduped.
@@ -3540,9 +3617,8 @@ fn replayed_log(
 /// records, observation). Gated by the unit's sharing and the run's publish
 /// mode; a no-op when either forbids it.
 ///
-/// The first failed put ends the upload: the store is unreachable or refusing,
-/// so later puts would only repeat it, and nothing is published past the
-/// failure, the observation (the backfill's presence key) included. The first
+/// A unit's artifact puts all run; if any fails, nothing is published past them:
+/// not the observation (the backfill's presence key) nor the manifest. The first
 /// failed unit of a run is named in full; the rest are counted for the summary
 /// `execute_dag` prints at the end.
 #[allow(clippy::too_many_arguments)]
@@ -3570,16 +3646,23 @@ fn upload_completion(
         let cloud_k = entry_cloud_key(meta, entry, seal_contrib);
         let recipe_namespace =
             recipe_namespace(&meta.project_id, &meta.cookfile_path, &meta.recipe_name);
+        let recipe_namespace = &recipe_namespace;
         let observation_bytes = output_log.encode();
         // Coarse zero / non-zero gate for the end-of-run CAS budget check: this
         // unit is about to write at least a determinant manifest to the store.
         published.count.fetch_add(1, Ordering::Relaxed);
+
+        // The data artifacts go up concurrently (bounded); the observation and the
+        // manifest follow only once every one of them has landed. Each job returns
+        // its own error text; the first by position wins.
+        let mut jobs: Vec<Box<dyn Fn() -> Result<(), String> + Send + Sync + '_>> = Vec::new();
 
         // Upload one artifact per declared output (2026-05-02 addendum spec §5.1).
         // Each artifact is keyed by artifact_key(cloud_key, idx, path) so a future
         // cache hit can restore them all independently.
         // CS-0085: iterate the resolved (glob-expanded) list.
         for (out_idx, output_path) in resolved_output_paths.iter().enumerate() {
+            jobs.push(Box::new(move || {
             let abs_output = working_dir.join(output_path);
             // COOK-180: classify each output via symlink_metadata (does NOT follow
             // links) so per-file fidelity round-trips: a regular file stores its real
@@ -3588,7 +3671,7 @@ fn upload_completion(
             // `kind`, so the empty body for symlink/dir kinds is intentional.
             let lstat = match std::fs::symlink_metadata(&abs_output) {
                 Ok(m) => m,
-                Err(_) => continue,
+                Err(_) => return Ok(()),
             };
             let ft = lstat.file_type();
             #[cfg(unix)]
@@ -3608,14 +3691,14 @@ fn upload_completion(
                         Some(artifact_kind::SYMLINK.to_string()),
                         Some(t),
                     ),
-                    None => continue,
+                    None => return Ok(()),
                 }
             } else if ft.is_dir() {
                 (Box::new(std::io::empty()), Some(artifact_kind::DIR.to_string()), None)
             } else {
                 match std::fs::File::open(&abs_output) {
                     Ok(f) => (Box::new(f), None, None),
-                    Err(_) => continue,
+                    Err(_) => return Ok(()),
                 }
             };
             let artifact_k = artifact_key(&cloud_k, out_idx as u32, output_path);
@@ -3639,6 +3722,8 @@ fn upload_completion(
             if let Err(e) = cache_ctx.backend.put(&artifact_k, &mut *body, &mut artifact_meta) {
                 return Err(format!("output {output_path}: {e}"));
             }
+            Ok(())
+            }));
         }
 
         // Upload the depfile as an implicit artifact at index outputs.len() so a
@@ -3648,6 +3733,7 @@ fn upload_completion(
         if let Some(di) = &meta.discovered_inputs {
             let depfile_idx = resolved_output_paths.len() as u32;
             let abs_depfile = working_dir.join(&di.from);
+            jobs.push(Box::new(move || {
             match std::fs::read(&abs_depfile) {
                 Ok(bytes) => {
                     let artifact_k = artifact_key(&cloud_k, depfile_idx, &di.from);
@@ -3684,6 +3770,8 @@ fn upload_completion(
                     );
                 }
             }
+            Ok(())
+            }));
 
             // COOK-177: publish the discovered-input PATH LIST under a DECLARED-inputs-only
             // key so a cold consumer can recover the full key without having a depfile.
@@ -3706,6 +3794,7 @@ fn upload_completion(
                 )
                 .unwrap_or_default();
                 let json = serde_json::to_vec(&discovered_paths).unwrap_or_default();
+                jobs.push(Box::new(move || {
                 let manifest_k = artifact_key(
                     &declared_key,
                     cook_cache::DISCOVERED_INPUTS_MANIFEST_INDEX,
@@ -3737,6 +3826,8 @@ fn upload_completion(
                 ) {
                     return Err(format!("discovered-inputs manifest: {e}"));
                 }
+                Ok(())
+                }));
 
                 // COOK-278: additionally maintain the multi-set manifest under
                 // its own reserved key. The single-set artifact above is
@@ -3745,12 +3836,14 @@ fn upload_completion(
                 // accumulates every distinct set seen for the declared key
                 // (newest first, capped). The v1 artifact keeps being written
                 // so pre-COOK-278 binaries sharing the store lose nothing.
+                let discovered_paths = discovered_paths.clone();
+                jobs.push(Box::new(move || {
                 let mut sets = cook_cache::read_discovered_input_sets(
                     cache_ctx.backend.as_ref(),
                     &declared_key,
                 );
                 sets.retain(|s| *s != discovered_paths);
-                sets.insert(0, discovered_paths);
+                sets.insert(0, discovered_paths.clone());
                 sets.truncate(cook_cache::DISCOVERED_INPUT_SETS_CAP);
                 let sets_json = serde_json::to_vec(&sets).unwrap_or_default();
                 let sets_k = artifact_key(
@@ -3783,6 +3876,8 @@ fn upload_completion(
                 ) {
                     return Err(format!("discovered-input sets manifest: {e}"));
                 }
+                Ok(())
+                }));
             }
         }
 
@@ -3801,6 +3896,7 @@ fn upload_completion(
                 cook_cache::hash_input_paths(&declared_refs, working_dir)
             {
                 let declared_key = meta_cloud_key(meta, seal_contrib, &declared_hashes);
+                jobs.push(Box::new(move || {
                 let observed: Vec<String> = entry
                     .module_inputs
                     .iter()
@@ -3843,6 +3939,8 @@ fn upload_completion(
                 ) {
                     return Err(format!("module-inputs manifest: {e}"));
                 }
+                Ok(())
+                }));
             }
         }
 
@@ -3852,6 +3950,7 @@ fn upload_completion(
         let first_idx = entry.outputs.len() - empty_dir_paths.len();
         for (i, ed) in empty_dir_paths.iter().enumerate() {
             let next_idx = (first_idx + i) as u32;
+            jobs.push(Box::new(move || {
             let abs_ed = working_dir.join(ed);
             #[cfg(unix)]
             let mode = std::fs::symlink_metadata(&abs_ed)
@@ -3886,6 +3985,19 @@ fn upload_completion(
             ) {
                 return Err(format!("empty dir {ed}: {e}"));
             }
+            Ok(())
+            }));
+        }
+
+        let errors = std::sync::Mutex::new(Vec::new());
+        for_each_bounded(&jobs.iter().enumerate().collect::<Vec<_>>(), |(i, job)| {
+            let _permit = published.gate.enter();
+            if let Err(e) = job() {
+                errors.lock().unwrap().push((*i, e));
+            }
+        });
+        if let Some((_, e)) = errors.into_inner().unwrap().into_iter().min_by_key(|(i, _)| *i) {
+            return Err(e);
         }
 
         // Last of the artifacts: the backfill uses this one as its presence key, so it
@@ -3911,6 +4023,7 @@ fn upload_completion(
             mode: ArtifactMeta::default_mode(),
             target: None,
         };
+        let permit = published.gate.enter();
         if let Err(e) = cook_cache::backend::put_bytes(
             cache_ctx.backend.as_ref(),
             &observation_k,
@@ -3920,13 +4033,14 @@ fn upload_completion(
             // A refused stream must not be paired with this run's scalars: keep both from one run.
             return Err(format!("observation: {e}"));
         }
+        drop(permit);
 
         // COOK-166: persist the producer determinant manifest alongside the shared
         // artifacts, keyed by the unit's cloud_key K. `local` units skip this
         // (the early return above).
         let mut manifest = build_determinant_manifest(
             CACHE_VERSION,
-            &recipe_namespace,
+            recipe_namespace,
             &cloud_k,
             meta.command_hash,
             meta.env_contribution,
@@ -3939,6 +4053,7 @@ fn upload_completion(
             probe_store,
         );
         manifest.observation = entry.observed.clone();
+        let _permit = published.gate.enter();
         if let Err(e) = cache_ctx.backend.as_ref().put_manifest(&cloud_k, &manifest) {
             return Err(format!("determinant manifest: {e}"));
         }

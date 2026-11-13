@@ -1016,3 +1016,38 @@ fn a_root_marker_unit_is_a_shared_hit_in_the_checkout_that_published_it() {
     assert_eq!(runs(&a, "build.runlog"), 1, "restored from the store, not rebuilt");
     assert!(a.join("dist/a.js").is_file());
 }
+
+/// Stops the server and returns its request log, one line per request.
+fn stop(mut served: Served, log: std::thread::JoinHandle<String>) -> String {
+    served.0.kill().unwrap();
+    wait_exit(&mut served.0, Duration::from_secs(5));
+    log.join().unwrap()
+}
+
+#[test]
+fn health_check_false_skips_the_runs_health_probe() {
+    let tmp = TempDir::new().unwrap();
+    let (served, addr, log) = start(&tmp);
+    let a = checkout(&tmp, "a", &addr, CP_UNIT, true);
+    run_in(&tmp, &a, &["build"]);
+    let mut cfg = std::fs::read_to_string(a.join(".cook/cloud.toml")).unwrap();
+    cfg.push_str("health_check = false\n");
+    std::fs::write(a.join(".cook/cloud.toml"), cfg).unwrap();
+    std::fs::write(a.join("src/in.txt"), "changed\n").unwrap();
+    run_in(&tmp, &a, &["build"]);
+    let log = stop(served, log);
+    assert_eq!(lines_containing(&log, "GET /v1/health").len(), 1, "only the first run probes:\n{log}");
+}
+
+#[test]
+fn a_run_whose_hits_the_store_served_sends_no_backfill_query() {
+    let tmp = TempDir::new().unwrap();
+    let (served, addr, log) = start(&tmp);
+    let a = checkout(&tmp, "a", &addr, THREE_UNITS, true);
+    run_in(&tmp, &a, &["build"]);
+    let b = checkout(&tmp, "b", &addr, THREE_UNITS, true);
+    run_in(&tmp, &b, &["build"]);
+    assert!(b.join("c.txt").is_file(), "B restores from the store");
+    let log = stop(served, log);
+    assert!(lines_containing(&log, "batch_query").is_empty(), "nothing to backfill, nothing asked:\n{log}");
+}

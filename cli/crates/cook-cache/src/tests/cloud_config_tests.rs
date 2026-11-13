@@ -720,3 +720,11 @@ max_size = "twenty gigs"
     assert_eq!(cfg.max_size_literal(), Some("twenty gigs"));
     assert!(cfg.max_size_bytes().is_err());
 }
+
+#[test]
+fn health_check_defaults_to_true_and_parses_false() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert!(CloudConfig::load_or_default(dir.path()).expect("load").cloud.health_check);
+    write_toml(dir.path(), "[cloud]\nhealth_check = false\n");
+    assert!(!CloudConfig::load_or_default(dir.path()).expect("load").cloud.health_check);
+}

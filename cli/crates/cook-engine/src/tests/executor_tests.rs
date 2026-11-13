@@ -2006,3 +2006,264 @@ fn local_hits_are_backfilled_with_one_presence_query() {
 fn local_hits_make_no_presence_query_when_publish_is_off() {
     assert!(queries_of_a_run_of_two_hits(false).is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Concurrent publishing: independent units and one unit's artifacts go up
+// together, bounded; a unit's observation and manifest still follow its artifacts.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum PutOp {
+    Artifact([u8; 32]),
+    Manifest([u8; 32]),
+}
+
+#[derive(Default)]
+struct PutLog {
+    /// (is_start, op), in the order the events happened.
+    events: Vec<(bool, PutOp)>,
+    started_puts: usize,
+    in_flight: usize,
+    max_in_flight: usize,
+}
+
+/// Records every `put` / `put_manifest` start and end, delegating to a `LocalBackend`.
+/// Puts whose start index is in `rendezvous` wait (up to 2 s) until a second put is in
+/// flight, so code that publishes serially times out; the put at `slow` index sleeps 0.6 s.
+struct RecordingBackend {
+    inner: cook_cache::backend::LocalBackend,
+    log: std::sync::Mutex<PutLog>,
+    cv: std::sync::Condvar,
+    rendezvous: std::ops::Range<usize>,
+    slow: Option<usize>,
+    /// Every put and manifest put sleeps this long, so concurrent ones overlap.
+    pause: Duration,
+}
+
+impl RecordingBackend {
+    fn new(dir: &std::path::Path, rendezvous: std::ops::Range<usize>, slow: Option<usize>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: cook_cache::backend::LocalBackend::new(dir.to_path_buf()),
+            log: Default::default(),
+            cv: Default::default(),
+            rendezvous,
+            slow,
+            pause: Duration::ZERO,
+        })
+    }
+    fn pausing(dir: &std::path::Path, pause: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            inner: cook_cache::backend::LocalBackend::new(dir.to_path_buf()),
+            log: Default::default(),
+            cv: Default::default(),
+            rendezvous: 0..0,
+            slow: None,
+            pause,
+        })
+    }
+    fn begin(&self, op: PutOp, is_put: bool) {
+        let mut log = self.log.lock().unwrap();
+        let idx = log.started_puts;
+        if is_put {
+            log.started_puts += 1;
+        }
+        log.events.push((true, op));
+        log.in_flight += 1;
+        log.max_in_flight = log.max_in_flight.max(log.in_flight);
+        self.cv.notify_all();
+        let log = if is_put && self.rendezvous.contains(&idx) {
+            self.cv.wait_timeout_while(log, Duration::from_secs(2), |l| l.in_flight < 2).unwrap().0
+        } else {
+            log
+        };
+        drop(log);
+        if is_put && self.slow == Some(idx) {
+            std::thread::sleep(Duration::from_millis(600));
+        }
+        std::thread::sleep(self.pause);
+    }
+    fn end(&self, op: PutOp) {
+        let mut log = self.log.lock().unwrap();
+        log.events.push((false, op));
+        log.in_flight -= 1;
+        self.cv.notify_all();
+    }
+}
+
+impl cook_cache::CacheBackend for RecordingBackend {
+    fn batch_query(
+        &self,
+        keys: &[cook_cache::CloudKey],
+    ) -> cook_cache::BackendResult<std::collections::BTreeSet<cook_cache::CloudKey>> {
+        self.inner.batch_query(keys)
+    }
+    fn get(
+        &self,
+        key: &cook_cache::CloudKey,
+    ) -> cook_cache::BackendResult<Option<Box<dyn std::io::Read + Send>>> {
+        self.inner.get(key)
+    }
+    fn get_with_meta(
+        &self,
+        key: &cook_cache::CloudKey,
+    ) -> cook_cache::BackendResult<Option<(Box<dyn std::io::Read + Send>, cook_cache::ArtifactMeta)>> {
+        self.inner.get_with_meta(key)
+    }
+    fn put(
+        &self,
+        key: &cook_cache::CloudKey,
+        reader: &mut dyn std::io::Read,
+        meta: &mut cook_cache::ArtifactMeta,
+    ) -> cook_cache::BackendResult<()> {
+        self.begin(PutOp::Artifact(*key), true);
+        let r = self.inner.put(key, reader, meta);
+        self.end(PutOp::Artifact(*key));
+        r
+    }
+    fn delete(&self, key: &cook_cache::CloudKey) -> cook_cache::BackendResult<()> {
+        self.inner.delete(key)
+    }
+    fn health(&self) -> cook_cache::BackendResult<()> {
+        self.inner.health()
+    }
+    fn put_manifest(
+        &self,
+        key: &cook_cache::CloudKey,
+        manifest: &cook_cache::backend::DeterminantManifest,
+    ) -> cook_cache::BackendResult<()> {
+        self.begin(PutOp::Manifest(*key), false);
+        let r = self.inner.put_manifest(key, manifest);
+        self.end(PutOp::Manifest(*key));
+        r
+    }
+    fn get_manifest(
+        &self,
+        key: &cook_cache::CloudKey,
+    ) -> cook_cache::BackendResult<Option<cook_cache::backend::DeterminantManifest>> {
+        self.inner.get_manifest(key)
+    }
+}
+
+/// Runs one cold build of `units` (recipe, shell command, outputs) with every
+/// unit independent, publishing to `backend`.
+fn run_publishing(backend: Arc<RecordingBackend>, units: &[(&str, &str, &[&str])]) {
+    let (wd, tmp) = tmp_dir();
+    let mut managers = BTreeMap::new();
+    let mut dag = Dag::new();
+    for (recipe, cmd, outs) in units {
+        managers.extend(empty_cache_managers(recipe, tmp.path()));
+        dag.add_node(
+            cook_node_disposition(shell(cmd), recipe, wd.clone(), outs.to_vec(), Default::default()),
+            &[],
+        )
+        .unwrap();
+    }
+    let ctx = Arc::new(CacheContext {
+        denylist: Arc::new(cook_cache::EnvDenylist::baseline()),
+        backend,
+        cloud_config: Arc::new(cook_cache::cloud_config::CloudConfig::default()),
+        project_root: tmp.path().to_path_buf(),
+        project_id: "test".to_string(),
+        publish_enabled: true,
+        replay_logs: false,
+    });
+    execute_dag(
+        dag,
+        4,
+        managers,
+        None,
+        ctx,
+        &[],
+        &BTreeMap::new(),
+        Arc::new(BTreeMap::new()),
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+}
+
+const THREE_OUTPUTS: &[&str] = &["o1.txt", "o2.txt", "o3.txt"];
+const MAKE_THREE: &str = "echo 1 > o1.txt; echo 2 > o2.txt; echo 3 > o3.txt";
+
+#[test]
+fn one_units_artifacts_are_published_concurrently() {
+    let store = TempDir::new().unwrap();
+    let backend = RecordingBackend::new(store.path(), 0..3, None);
+    run_publishing(backend.clone(), &[("solo", MAKE_THREE, THREE_OUTPUTS)]);
+    let max = backend.log.lock().unwrap().max_in_flight;
+    assert!(max >= 2, "a unit's three outputs went up one at a time (max in flight {max})");
+}
+
+#[test]
+fn independent_units_that_finish_together_publish_concurrently() {
+    // Unit z finishes at once and its first put is slow, so a and b (0.2 s each)
+    // are both queued when the loop next looks; their puts are the 3rd and 4th.
+    let store = TempDir::new().unwrap();
+    let backend = RecordingBackend::new(store.path(), 2..4, Some(0));
+    run_publishing(
+        backend.clone(),
+        &[
+            ("z", "echo z > oz.txt", &["oz.txt"]),
+            ("a", "sleep 0.2; echo a > oa.txt", &["oa.txt"]),
+            ("b", "sleep 0.2; echo b > ob.txt", &["ob.txt"]),
+        ],
+    );
+    let max = backend.log.lock().unwrap().max_in_flight;
+    assert!(max >= 2, "two queued units were published one after the other (max in flight {max})");
+}
+
+#[test]
+fn requests_in_flight_stay_within_the_publish_bound_across_units() {
+    // Eight units of nine outputs each: nested per-unit fan-out alone would put far more
+    // than MAX_IN_FLIGHT requests on the wire.
+    let store = TempDir::new().unwrap();
+    let backend = RecordingBackend::pausing(store.path(), Duration::from_millis(60));
+    let outs: Vec<String> = (0..9).map(|i| format!("o{i}.txt")).collect();
+    let outs_ref: Vec<&str> = outs.iter().map(String::as_str).collect();
+    let cmd = "for i in 0 1 2 3 4 5 6 7 8; do echo $i > o$i.txt; done";
+    let names: Vec<String> = (0..8).map(|i| format!("u{i}")).collect();
+    let units: Vec<(&str, &str, &[&str])> = names.iter().map(|n| (n.as_str(), cmd, outs_ref.as_slice())).collect();
+    run_publishing(backend.clone(), &units);
+    let max = backend.log.lock().unwrap().max_in_flight;
+    let bound = cook_cache::cloud_backend::MAX_IN_FLIGHT;
+    assert!(max >= 2, "nothing overlapped (max in flight {max})");
+    assert!(max <= bound, "{max} requests in flight; the bound is {bound}");
+}
+
+#[test]
+fn a_manifest_is_put_after_its_artifacts_and_the_observation_after_the_rest() {
+    let store = TempDir::new().unwrap();
+    let backend = RecordingBackend::new(store.path(), 0..4, None);
+    run_publishing(
+        backend.clone(),
+        &[("p", MAKE_THREE, THREE_OUTPUTS), ("q", MAKE_THREE, THREE_OUTPUTS)],
+    );
+    let log = backend.log.lock().unwrap();
+    assert!(log.max_in_flight >= 2, "nothing overlapped, so ordering proves nothing");
+    let pos = |start: bool, op: &PutOp| log.events.iter().position(|(s, o)| *s == start && o == op);
+    let manifests: Vec<[u8; 32]> = log
+        .events
+        .iter()
+        .filter_map(|(s, o)| match o {
+            PutOp::Manifest(k) if *s => Some(*k),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(manifests.len(), 2, "both units publish a manifest");
+    for k in manifests {
+        let manifest_start = pos(true, &PutOp::Manifest(k)).unwrap();
+        let obs = PutOp::Artifact(cook_cache::artifact_key(
+            &k,
+            cook_cache::OBSERVATION_INDEX,
+            cook_cache::OBSERVATION_PATH,
+        ));
+        let obs_start = pos(true, &obs).expect("observation put");
+        assert!(pos(false, &obs).unwrap() < manifest_start, "observation ended before the manifest started");
+        for (i, path) in THREE_OUTPUTS.iter().enumerate() {
+            let a = PutOp::Artifact(cook_cache::artifact_key(&k, i as u32, path));
+            let end = pos(false, &a).expect("output put");
+            assert!(end < obs_start, "{path} ended before the observation started");
+            assert!(end < manifest_start, "{path} ended before the manifest started");
+        }
+    }
+}
