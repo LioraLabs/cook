@@ -104,6 +104,7 @@ fn restore_on_hit_writes_bytes_back_to_disk_and_returns_skip() {
         backend: backend.as_ref(),
         recipe_namespace,
         declared_outputs: &["**"],
+        spread: None,
     };
     let (result, _) = needs_rebuild_cook(
         Some(&entry),
@@ -163,6 +164,7 @@ fn restore_miss_falls_through_to_output_changed() {
         backend: backend.as_ref(),
         recipe_namespace: "proj/Cookfile::build",
         declared_outputs: &["**"],
+        spread: None,
     };
     let (result, _) = needs_rebuild_cook(
         Some(&entry),
@@ -273,6 +275,7 @@ fn restore_rejects_tampered_backend_bytes() {
         backend: backend.as_ref(),
         recipe_namespace,
         declared_outputs: &["**"],
+        spread: None,
     };
     let (result, updated) = needs_rebuild_cook(
         Some(&entry),

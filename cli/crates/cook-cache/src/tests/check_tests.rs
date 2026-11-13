@@ -1451,7 +1451,7 @@ mod cold_probe_tests {
     fn the_probes_first_artifact_is_the_first_entry_of_a_published_restore_list() {
         let b = FakeBackend::default();
         let declared = ["a.o", "b.o"];
-        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared };
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
         let probe = cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).expect("fixed unit");
         b.insert_manifest(probe.cloud_key, manifest(vec!["a.o".into(), "b.o".into()]));
         let (list, _) = restore_list(&b, &probe.cloud_key, &declared, &declared, None).unwrap();
@@ -1464,14 +1464,14 @@ mod cold_probe_tests {
     fn only_a_unit_fetched_by_one_key_with_a_fixed_list_is_probed() {
         let b = FakeBackend::default();
         let lit = ["a.o"];
-        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &lit };
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &lit, spread: None };
         let di = DiscoveredInputs { from: "a.d".into(), format: "make".into() };
         assert!(cold_probe(&ctx, 1, 2, 3, &[], &lit, None, false).is_some());
         assert!(cold_probe(&ctx, 1, 2, 3, &[], &[], None, false).is_none());
         assert!(cold_probe(&ctx, 1, 2, 3, &[], &lit, Some(&di), false).is_none());
         assert!(cold_probe(&ctx, 1, 2, 3, &[], &lit, None, true).is_none());
         let glob = ["*.o"];
-        let gctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &glob };
+        let gctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &glob, spread: None };
         assert!(cold_probe(&gctx, 1, 2, 3, &[], &["a.o"], None, false).is_none());
     }
 }
@@ -1554,14 +1554,14 @@ mod manifest_hit_tests {
     }
 
     fn hit(b: &Counting, declared: &[&str]) -> Result<ManifestHit, ManifestMiss> {
-        let ctx = RestoreCtx { backend: b, recipe_namespace: "ns", declared_outputs: declared };
+        let ctx = RestoreCtx { backend: b, recipe_namespace: "ns", declared_outputs: declared, spread: None };
         manifest_hit(&ctx, 1, 2, 3, &[9], declared, None, false)
     }
 
     /// Publishes `a.o`/`b.o` under the key `hit` will compute, with the given recorded hashes.
     fn publish(b: &Counting, recorded: &[(&str, u64)]) {
         let declared = ["a.o", "b.o"];
-        let ctx = RestoreCtx { backend: b, recipe_namespace: "ns", declared_outputs: &declared };
+        let ctx = RestoreCtx { backend: b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
         let key = crate::cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).unwrap().cloud_key;
         for (i, (p, body)) in [("a.o", &b"AAA"[..]), ("b.o", &b"BB"[..])].into_iter().enumerate() {
             b.inner.insert(artifact_key(&key, i as u32, p), body.to_vec(), fake_meta(None, 0o644, None, body));
@@ -1592,7 +1592,7 @@ mod manifest_hit_tests {
     fn no_hit_for_a_forged_manifest_path() {
         let b = counting();
         let declared = ["a.o"];
-        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared };
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
         let key = crate::cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).unwrap().cloud_key;
         b.inner.insert_manifest(key, manifest(&["a.o", ".git/hooks/pre-commit"], &[("a.o", 1), (".git/hooks/pre-commit", 2)]));
         assert_eq!(hit(&b, &declared).err(), Some(ManifestMiss::Unusable));
@@ -1603,12 +1603,12 @@ mod manifest_hit_tests {
         let b = counting();
         publish(&b, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"BB"))]);
         let declared = ["a.o", "b.o"];
-        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared };
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
         let di = DiscoveredInputs { from: "a.d".into(), format: "make".into() };
         assert!(manifest_hit(&ctx, 1, 2, 3, &[9], &declared, Some(&di), false).is_err());
         assert!(manifest_hit(&ctx, 1, 2, 3, &[9], &declared, None, true).is_err());
         let glob = ["*.o"];
-        let gctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &glob };
+        let gctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &glob, spread: None };
         assert!(manifest_hit(&gctx, 1, 2, 3, &[9], &["a.o"], None, false).is_err());
         assert_eq!(b.manifests.load(Ordering::SeqCst), 0, "ineligible units never read");
     }
@@ -1619,7 +1619,7 @@ mod manifest_hit_tests {
         let b = counting();
         publish(&b, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"BB"))]);
         let declared = ["a.o", "b.o"];
-        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared };
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
         let h = hit(&b, &declared).ok().unwrap();
         assert!(restore_manifest_hit(&ctx, &h, wd.path()));
         assert_eq!(std::fs::read(wd.path().join("a.o")).unwrap(), b"AAA");
@@ -1627,7 +1627,7 @@ mod manifest_hit_tests {
         let wd2 = tempfile::tempdir().unwrap();
         let bad = counting();
         publish(&bad, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"not BB"))]);
-        let ctx = RestoreCtx { backend: &bad, recipe_namespace: "ns", declared_outputs: &declared };
+        let ctx = RestoreCtx { backend: &bad, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
         let h = hit(&bad, &declared).ok().unwrap();
         assert!(!restore_manifest_hit(&ctx, &h, wd2.path()));
     }

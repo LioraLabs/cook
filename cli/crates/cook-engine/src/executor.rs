@@ -1066,6 +1066,7 @@ pub fn execute_dag(
         cache_managers: &BTreeMap<String, Arc<ThreadSafeCacheManager>>,
         cache_ctx: &CacheContext,
         probe_store: &cook_probe::store::ProbeValueStore,
+        gate: &RequestGate,
     ) -> CacheDecision {
         let probe_store = &probe_store.for_recipe(&work_node.recipe_name);
         use cook_contracts::cache::record::{cacheability, Cacheability};
@@ -1130,7 +1131,7 @@ pub fn execute_dag(
         );
         let input_refs: Vec<&str> = resolved_inputs.iter().map(|s| s.as_str()).collect();
         let current_outputs: Vec<&str> = current_outputs_storage.iter().map(|s| s.as_str()).collect();
-        with_restore_ctx(meta, cache_ctx, |restore_ctx, _| {
+        with_restore_ctx(meta, cache_ctx, Some(gate), |restore_ctx, _| {
             // COOK-161: fold the effective seal set's probe values (materialised
             // by now — the unit depends on its sealed probes) into the key.
             let seal_contrib = crate::seal::seal_contribution(&meta.seal_keys, probe_store);
@@ -1479,7 +1480,7 @@ pub fn execute_dag(
             // a third time in the walk); upgrade by carrying the hashes to the
             // check if hashing shows in profiles.
             let Some(inputs) = unit_inputs(wn, meta, probe_store, |_| None) else { continue };
-            let probe = with_restore_ctx(meta, cache_ctx, |ctx, declared| {
+            let probe = with_restore_ctx(meta, cache_ctx, None, |ctx, declared| {
                 cook_cache::cold_probe(
                     ctx,
                     meta.command_hash,
@@ -1633,7 +1634,7 @@ pub fn execute_dag(
         };
         let rest: Vec<usize> = eligible.into_iter().filter(|id| !out.contains_key(id)).collect();
         out.extend(par_gated(&rest, published, |&id| {
-            (id, check_node_cache(dag.node(id).payload(), cache_managers, ctx, probe_store))
+            (id, check_node_cache(dag.node(id).payload(), cache_managers, ctx, probe_store, &published.gate))
         }));
         out
     }
@@ -1682,10 +1683,12 @@ pub fn execute_dag(
     }
 
     /// Calls `f` with the shared-store view of one unit: its namespace and
-    /// declared outputs, the arguments every lookup of it is keyed by.
+    /// declared outputs, the arguments every lookup of it is keyed by. With a
+    /// gate, a restore fetches the unit's outputs at once under it.
     fn with_restore_ctx<R>(
         meta: &cook_contracts::CacheMeta,
         cache_ctx: &CacheContext,
+        gate: Option<&RequestGate>,
         f: impl FnOnce(&RestoreCtx, &[&str]) -> R,
     ) -> R {
         let namespace = recipe_namespace(&meta.project_id, &meta.cookfile_path, &meta.recipe_name);
@@ -1694,6 +1697,7 @@ pub fn execute_dag(
             backend: cache_ctx.backend.as_ref(),
             recipe_namespace: &namespace,
             declared_outputs: &declared,
+            spread: gate.map(|g| g as &dyn cook_cache::Spread),
         };
         f(&ctx, &declared)
     }
@@ -1714,7 +1718,7 @@ pub fn execute_dag(
             let wn = dag.node(id).payload();
             let meta = wn.cache_meta.as_ref()?;
             let inputs = unit_inputs(wn, meta, probe_store, |p| predicted.get(&wn.working_dir.join(p)).copied())?;
-            let found = with_restore_ctx(meta, ctx, |rc, declared| {
+            let found = with_restore_ctx(meta, ctx, None, |rc, declared| {
                 cook_cache::manifest_hit(
                     rc,
                     meta.command_hash,
@@ -1832,7 +1836,9 @@ pub fn execute_dag(
             let wn = dag.node(w.id).payload();
             skipped.contains(&w.id)
                 || wn.cache_meta.as_ref().is_some_and(|meta| {
-                    with_restore_ctx(meta, cache_ctx, |rc, _| cook_cache::restore_manifest_hit(rc, &w.hit, &wn.working_dir))
+                    with_restore_ctx(meta, cache_ctx, Some(&published.gate), |rc, _| {
+                        cook_cache::restore_manifest_hit(rc, &w.hit, &wn.working_dir)
+                    })
                 })
         });
 
@@ -2058,6 +2064,7 @@ pub fn execute_dag(
                             cache_managers,
                             cache_ctx,
                             &pool.probe_value_store(),
+                            &published.gate,
                         )
                     };
                     let (served, cause) = match decision {
@@ -2520,7 +2527,7 @@ pub fn execute_dag(
                 // Check cache before executing.
                 // COOK-162: `pinned` cold-miss aborts the node like a failed step.
                 let miss_cause = match decided.remove(&id).unwrap_or_else(|| {
-                    check_node_cache(work_node, cache_managers, cache_ctx, &pool.probe_value_store())
+                    check_node_cache(work_node, cache_managers, cache_ctx, &pool.probe_value_store(), &published.gate)
                 }) {
                     CacheDecision::Hit { shared } => {
                         if !shared {
@@ -3738,7 +3745,8 @@ pub struct Published {
 }
 
 /// Counts requests in flight; `enter` blocks while `MAX_IN_FLIGHT` are running. Leaf jobs only,
-/// so a thread never holds a permit while waiting for another.
+/// so a thread never holds a permit while waiting for another: a nested fan-out (one unit's
+/// restore, [`cook_cache::Spread`]) adds threads only for permits `try_enter` finds free.
 #[derive(Default)]
 pub(crate) struct RequestGate {
     running: std::sync::Mutex<usize>,
@@ -3755,6 +3763,39 @@ impl RequestGate {
         }
         *n += 1;
         Permit(self)
+    }
+
+    fn try_enter(&self) -> Option<Permit<'_>> {
+        let mut n = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        (*n < cook_cache::cloud_backend::MAX_IN_FLIGHT).then(|| {
+            *n += 1;
+            Permit(self)
+        })
+    }
+}
+
+/// The calling thread works under whatever permit it already holds (none on the serial
+/// path, as before); each helper runs under a permit taken without waiting.
+impl cook_cache::Spread for RequestGate {
+    fn spread(&self, n: usize, job: &(dyn Fn(usize) + Sync)) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = &|| loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            job(i);
+        };
+        std::thread::scope(|s| {
+            for _ in 1..n {
+                let Some(permit) = self.try_enter() else { break };
+                s.spawn(move || {
+                    let _permit = permit;
+                    work();
+                });
+            }
+            work();
+        });
     }
 }
 

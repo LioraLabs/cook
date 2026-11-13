@@ -114,6 +114,7 @@ fn multi_output_restore_writes_all_outputs() {
         backend: backend.as_ref(),
         recipe_namespace,
         declared_outputs: &["**"],
+        spread: None,
     };
     let (result, _) = needs_rebuild_cook(
         Some(&entry),
@@ -207,6 +208,7 @@ fn multi_output_partial_miss_falls_back_to_rebuild() {
         backend: backend.as_ref(),
         recipe_namespace,
         declared_outputs: &["**"],
+        spread: None,
     };
     let (result, _) = needs_rebuild_cook(
         Some(&entry),

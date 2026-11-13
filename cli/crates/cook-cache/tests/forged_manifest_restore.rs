@@ -6,6 +6,8 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -172,10 +174,10 @@ fn a_forged_remote_manifest_writes_nothing_outside_the_workspace() {
                 client.put_manifest(&k, &m).unwrap();
             }
 
-            let wild = RestoreCtx { backend: &client, recipe_namespace: NS, declared_outputs: &["out.o", "**"] };
+            let wild = RestoreCtx { backend: &client, recipe_namespace: NS, declared_outputs: &["out.o", "**"], spread: common::spread() };
             let wild_got = fetch_by_key(&wild, 1, 2, 3, &hashes, &["out.o"], &ws, None, false);
             let wild_wrote = std::fs::read(ws.join("out.o")).is_ok();
-            let ctx = RestoreCtx { backend: &client, recipe_namespace: NS, declared_outputs: &["out.o"] };
+            let ctx = RestoreCtx { backend: &client, recipe_namespace: NS, declared_outputs: &["out.o"], spread: common::spread() };
             let got = fetch_by_key(&ctx, 1, 2, 3, &hashes, &["out.o"], &ws, None, false);
             seen.push((
                 e.path.clone(),
@@ -210,7 +212,7 @@ fn a_cold_restore_refuses_a_declared_path_outside_the_workspace() {
         let store = tempfile::tempdir().unwrap();
         let backend = LocalBackend::new(store.path().into());
         put_artifact(&backend, &k, 0, &e.path, b"pwned", e.kind, e.target);
-        let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &[e.path.as_str()] };
+        let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &[e.path.as_str()], spread: common::spread() };
         let got = fetch_by_key(&ctx, 1, 2, 3, &hashes, &[e.path.as_str()], &ws, None, false);
         assert!(got.is_none(), "{:?}: an escaping path is a miss", e.path);
         assert!(!(e.landed)(outer.path()), "{:?} landed outside the workspace", e.path);
@@ -246,7 +248,7 @@ fn a_warm_restore_refuses_a_recorded_path_outside_the_workspace() {
         observed: None,
         module_inputs: Vec::new(),
     };
-    let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &[path] };
+    let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &[path], spread: common::spread() };
     let (result, _) = needs_rebuild_cook(Some(&entry), &["in.c"], &[path], 1, 2, 3, &ws, Some(&ctx), None, false);
     assert!(matches!(result, RebuildResult::Rebuild(_)), "got {result:?}");
     assert!(!exists(&outer.path().join("escaped.txt")), "the record's path landed outside");
@@ -262,7 +264,7 @@ fn cold(ws: &Path, hashes: &[u64], outputs: &[(&str, Option<&str>, Option<&str>)
     for (i, (path, kind, target)) in outputs.iter().enumerate() {
         put_artifact(&backend, k, i as u32, path, b"pwned", *kind, *target);
     }
-    let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &paths };
+    let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &paths, spread: common::spread() };
     fetch_by_key(&ctx, 1, 2, 3, hashes, &paths, ws, None, false).map(|o| o.restored_outputs)
 }
 
@@ -317,7 +319,7 @@ fn a_forged_manifest_writes_nothing_the_unit_does_not_declare() {
     std::fs::write(ws.join("Cookfile"), b"mine").unwrap();
     let store = tempfile::tempdir().unwrap();
     let backend = LocalBackend::new(store.path().into());
-    let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &["dist/*.js"] };
+    let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &["dist/*.js"], spread: common::spread() };
     put_artifact(&backend, &k, 0, "dist/app.js", b"obj", None, None);
     for (i, path) in [".git/hooks/pre-commit", "Cookfile"].into_iter().enumerate() {
         put_artifact(&backend, &k, 1 + i as u32, path, b"pwned", None, None);
@@ -362,7 +364,7 @@ fn a_forged_manifest_cannot_leave_a_declared_directory() {
             put_artifact(&backend, &k, i as u32, p, b"pwned", *kind, *t);
         }
         backend.put_manifest(&k, &manifest(&k, outs.iter().map(|o| o.0.to_string()).collect(), vec![])).unwrap();
-        let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &[declared] };
+        let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &[declared], spread: common::spread() };
         let got = fetch_by_key(&ctx, 1, 2, 3, &hashes, &["out/a"], &ws, None, false);
         let names: Vec<&str> = outs.iter().map(|o| o.0).collect();
         assert_eq!(std::fs::read(ws.join("Cookfile")).unwrap(), b"mine", "{declared} {names:?}: the Cookfile was overwritten");
@@ -393,7 +395,7 @@ fn forge(declared: &str, outs: &[(&str, Option<&str>, Option<&str>)], empties: &
     }
     let files = outs.iter().map(|o| o.0).filter(|p| !empties.contains(p)).map(str::to_string).collect();
     backend.put_manifest(&k, &manifest(&k, files, empties.iter().map(|e| e.to_string()).collect())).unwrap();
-    let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &[declared] };
+    let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &[declared], spread: common::spread() };
     let got = fetch_by_key(&ctx, 1, 2, 3, &hashes, &[outs[0].0], &ws, None, false).map(|o| o.restored_outputs);
     (outer, ws, got)
 }
@@ -463,7 +465,7 @@ fn a_warm_restore_refuses_a_link_the_store_swapped_in() {
         observed: None,
         module_inputs: Vec::new(),
     };
-    let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &["out/"] };
+    let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &["out/"], spread: common::spread() };
     let (result, _) = needs_rebuild_cook(Some(&entry), &["in.c"], &["out/a"], 1, 2, 3, &ws, Some(&ctx), None, false);
     assert!(matches!(result, RebuildResult::Rebuild(_)), "got {result:?}");
     assert!(!exists(&ws.join("out/a")), "the swapped-in link was restored");
@@ -532,10 +534,30 @@ fn a_rejected_manifest_is_a_miss_for_a_glob_unit_and_the_declaration_for_a_liter
         put_artifact(&backend, &k, 0, "dist/app.js", b"obj", None, None);
         put_artifact(&backend, &k, 1, "Cookfile", b"pwned", None, None);
         backend.put_manifest(&k, &manifest(&k, vec!["dist/app.js".into(), "Cookfile".into()], vec![])).unwrap();
-        let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &[declared] };
+        let ctx = RestoreCtx { backend: &backend, recipe_namespace: NS, declared_outputs: &[declared], spread: common::spread() };
         let got = fetch_by_key(&ctx, 1, 2, 3, &hashes, &["dist/app.js"], &ws, None, false);
         assert_eq!(got.map(|o| o.restored_outputs), fetched, "{declared}");
         assert_eq!(exists(&ws.join("dist/app.js")), fetched.is_some(), "{declared}: a miss writes nothing");
         assert!(!exists(&ws.join("Cookfile")), "{declared}: the forged path was written");
     }
+}
+
+/// Every case above again with the first restore pass spread across threads:
+/// the same hits, misses and files on disk as serially.
+#[test]
+fn forged_manifests_are_refused_the_same_with_a_threaded_first_pass() {
+    common::threaded(|| {
+        a_forged_remote_manifest_writes_nothing_outside_the_workspace();
+        a_cold_restore_refuses_a_declared_path_outside_the_workspace();
+        a_warm_restore_refuses_a_recorded_path_outside_the_workspace();
+        a_chain_of_links_does_not_carry_a_restore_outside();
+        a_link_already_in_the_workspace_does_not_carry_a_restore_outside();
+        a_forged_manifest_writes_nothing_the_unit_does_not_declare();
+        a_forged_manifest_cannot_leave_a_declared_directory();
+        a_restored_link_points_only_at_a_declared_output();
+        a_warm_restore_refuses_a_link_the_store_swapped_in();
+        a_forged_manifest_names_nothing_a_declaration_covers_by_accident();
+        reconciling_a_directory_output_never_goes_through_a_link();
+        a_rejected_manifest_is_a_miss_for_a_glob_unit_and_the_declaration_for_a_literal_one();
+    });
 }

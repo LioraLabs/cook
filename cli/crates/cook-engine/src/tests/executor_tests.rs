@@ -2951,3 +2951,111 @@ fn a_candidate_past_the_first_level_with_one_walked_and_one_completed_dependency
     assert_eq!(&order[..2], "MM", "a's and c's manifests are read before any artifact: {order}");
     assert_eq!(std::fs::read(wb.join("out/c.o")).unwrap(), std::fs::read(wa.join("out/c.o")).unwrap());
 }
+
+// ---------------------------------------------------------------------------
+// One unit's outputs restore at once, under the run's request bound.
+// ---------------------------------------------------------------------------
+
+/// How the second build of [`peak_restoring`] finds the first one's outputs.
+#[derive(Clone, Copy)]
+enum Second {
+    /// A fresh checkout: the warm walk serves the units from their manifests.
+    Walked,
+    /// A fresh checkout whose units the walk does not take (a depfile names
+    /// more inputs): the ordinary fetch by key serves them.
+    Fetched,
+    /// The same checkout with its outputs deleted: the local record's restore.
+    Deleted,
+}
+
+/// Builds `units` independent units of `outputs` same-stem outputs each, then
+/// a second time as `second` says against a store that lags every read.
+/// Asserts the second build ran nothing and restored every output byte for
+/// byte; returns its peak of reads in flight.
+fn peak_restoring(units: usize, outputs: usize, second: Second) -> usize {
+    let tmp = TempDir::new().unwrap();
+    let (backend, ctx) = counting_rig(tmp.path());
+    let build = |name: &str, index: &str| {
+        let wd = tmp.path().join(name);
+        std::fs::create_dir_all(wd.join("src")).unwrap();
+        let mut managers = BTreeMap::new();
+        let mut dag = Dag::new();
+        for u in 0..units {
+            let recipe = format!("u{u}");
+            std::fs::write(wd.join(format!("src/{u}.s")), format!("unit {u}\n")).unwrap();
+            managers.extend(empty_cache_managers(&recipe, &tmp.path().join(index)));
+            let outs: Vec<String> = (0..outputs).map(|o| format!("out/{u}/game.e{o}")).collect();
+            let cmd = format!(
+                "mkdir -p out/{u}; for o in $(seq 0 {}); do cat src/{u}.s > out/{u}/game.e$o; echo $o >> out/{u}/game.e$o; done; \
+                 echo 'out/{u}/game.e0: src/{u}.s' > out/{u}/game.d",
+                outputs - 1
+            );
+            let mut node = cook_node_disposition(
+                shell(&cmd),
+                &recipe,
+                wd.clone(),
+                outs.iter().map(String::as_str).collect(),
+                Default::default(),
+            );
+            let meta = node.cache_meta.as_mut().unwrap();
+            meta.inputs = vec![format!("src/{u}.s").into()];
+            if matches!(second, Second::Fetched) {
+                meta.discovered_inputs = Some(cook_contracts::DiscoveredInputs {
+                    from: format!("out/{u}/game.d"),
+                    format: "make".to_string(),
+                });
+            }
+            dag.add_node(node, &[]).unwrap();
+        }
+        let (ran, _) = run_dag(dag, managers, &ctx);
+        (wd, ran)
+    };
+    let (a, ran) = build("a", "idx-a");
+    assert_eq!(ran.len(), units);
+    let (wd, index) = match second {
+        Second::Deleted => {
+            std::fs::remove_dir_all(a.join("out")).unwrap();
+            ("a", "idx-a")
+        }
+        _ => ("b", "idx-b"),
+    };
+    backend.delay_ms.store(40, std::sync::atomic::Ordering::SeqCst);
+    backend.peak_in_flight.store(0, std::sync::atomic::Ordering::SeqCst);
+    let (b, ran) = build(wd, index);
+    assert!(ran.is_empty(), "nothing rebuilt: {ran:?}");
+    let expected = |u: usize, o: usize| format!("unit {u}\n{o}\n");
+    for u in 0..units {
+        for o in 0..outputs {
+            let got = std::fs::read_to_string(b.join(format!("out/{u}/game.e{o}"))).unwrap();
+            assert_eq!(got, expected(u, o), "unit {u} output {o}");
+        }
+    }
+    backend.peak_in_flight.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[test]
+fn a_walked_units_outputs_download_at_once() {
+    let peak = peak_restoring(1, 4, Second::Walked);
+    assert!(peak >= 2, "one unit's four outputs came down one after another (peak {peak})");
+}
+
+#[test]
+fn a_fetched_units_outputs_download_at_once() {
+    let peak = peak_restoring(1, 4, Second::Fetched);
+    assert!(peak >= 2, "one unit's four outputs came down one after another (peak {peak})");
+}
+
+#[test]
+fn a_deleted_units_outputs_restore_at_once() {
+    let peak = peak_restoring(1, 4, Second::Deleted);
+    assert!(peak >= 2, "one unit's four outputs came down one after another (peak {peak})");
+}
+
+#[test]
+fn restoring_many_units_of_many_outputs_stays_within_the_request_bound() {
+    let bound = cook_cache::cloud_backend::MAX_IN_FLIGHT;
+    for second in [Second::Walked, Second::Fetched, Second::Deleted] {
+        let peak = peak_restoring(8, 9, second);
+        assert!((2..=bound).contains(&peak), "peak in flight {peak}; the bound is {bound}");
+    }
+}

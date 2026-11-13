@@ -4,6 +4,8 @@
 //! symlink targets are rejected (the restore reports a miss and nothing escapes
 //! the working dir). Spec §8.6 cache integrity + symlink hardening.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -155,6 +157,7 @@ fn golden_round_trip_restores_file_mode_symlink_and_empty_dir() {
         backend: backend.as_ref(),
         recipe_namespace,
         declared_outputs: &["**"],
+        spread: common::spread(),
     };
     let (result, _) = needs_rebuild_cook(
         Some(&entry),
@@ -282,6 +285,7 @@ fn security_poisoned_symlink_targets_are_rejected() {
         backend: backend.as_ref(),
         recipe_namespace,
         declared_outputs: &["**"],
+        spread: common::spread(),
     };
     let (result, updated) = needs_rebuild_cook(
         Some(&entry),
@@ -321,4 +325,15 @@ fn security_poisoned_symlink_targets_are_rejected() {
         std::fs::symlink_metadata(wd.join("abs_link")).is_err(),
         "no dangling absolute-target symlink may remain"
     );
+}
+
+/// The same cases with the first restore pass spread across threads: the
+/// outcomes and files on disk are the serial ones.
+#[test]
+#[cfg(unix)]
+fn the_round_trip_and_the_poisoned_targets_hold_with_a_threaded_first_pass() {
+    common::threaded(|| {
+        golden_round_trip_restores_file_mode_symlink_and_empty_dir();
+        security_poisoned_symlink_targets_are_rejected();
+    });
 }

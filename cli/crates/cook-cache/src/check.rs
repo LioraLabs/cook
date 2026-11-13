@@ -273,6 +273,37 @@ pub struct RestoreCtx<'a> {
     /// cover is read as absent, and a symlink restores only pointing at a path
     /// they cover ([`crate::declared_output_covers`]).
     pub declared_outputs: &'a [&'a str],
+    /// Runs the first pass of a restore's per-output fetches; `None` fetches
+    /// them one after another.
+    pub spread: Option<&'a dyn Spread>,
+}
+
+/// Runs a restore's independent per-output jobs, possibly at once. The
+/// caller owns the request bound: each helper thread an implementation starts
+/// holds a permit of it, while the calling thread's own jobs count against
+/// whatever permit the caller already holds (possibly none).
+pub trait Spread: Sync {
+    /// Calls `job(i)` once for every `i` in `0..n`; returns once all have.
+    fn spread(&self, n: usize, job: &(dyn Fn(usize) + Sync));
+}
+
+/// Two-pass restore (symlink-last) of `n` outputs, `one(i)` restoring index
+/// `i`. Pass 1 attempts every index (at once under `ctx.spread`); once it is
+/// done, pass 2 retries its misses in order, so a symlink whose target pass 1
+/// materialised now resolves.
+fn restore_two_pass(ctx: &RestoreCtx, n: usize, one: impl Fn(usize) -> bool + Sync) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let missed: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+    let pass1 = |i: usize| {
+        if !one(i) {
+            missed[i].store(true, Relaxed);
+        }
+    };
+    match ctx.spread {
+        Some(s) => s.spread(n, &pass1),
+        None => (0..n).for_each(pass1),
+    }
+    (0..n).filter(|&i| missed[i].load(Relaxed)).all(one)
 }
 
 /// Check if a cook layer (with output) needs to rebuild.
@@ -692,7 +723,11 @@ fn restore_one(
             // EOF, the warm-path xxh3 anchor below) land BEFORE the rename, so
             // tampered bytes only ever exist under the tmp name, never at the
             // output path.
-            let tmp = abs.with_extension("cook.tmp");
+            // The whole name plus a suffix: same-stem outputs (game.sfc, game.sym)
+            // restore at once and must not share a temp file.
+            let mut tmp = abs.clone().into_os_string();
+            tmp.push(".cook.tmp");
+            let tmp = std::path::PathBuf::from(tmp);
             let copied = (|| {
                 // A fresh file, never one a planted link at the temp name points to.
                 let _ = std::fs::remove_file(&tmp);
@@ -759,22 +794,8 @@ fn try_restore(
     // pinned to the locally-trusted `StepEntry` hash via `restore_one`'s
     // `expected_content_hash` (spec §8.6) — the warm-path defence the cold
     // `fetch_by_key` path cannot provide.
-    let mut pending: Vec<usize> = Vec::new();
-    for &idx in needs_restore {
-        let path = current_outputs[idx];
-        let artifact_k = crate::cas_backend::artifact_key(&cloud_k, idx as u32, path);
-        if !restore_one(
-            ctx.backend,
-            &artifact_k,
-            path,
-            working_dir,
-            ctx.declared_outputs,
-            Some(entry.outputs[idx].hash),
-        ) {
-            pending.push(idx);
-        }
-    }
-    let restored = pending.into_iter().all(|idx| {
+    let restored = restore_two_pass(ctx, needs_restore.len(), |i| {
+        let idx = needs_restore[i];
         let path = current_outputs[idx];
         let artifact_k = crate::cas_backend::artifact_key(&cloud_k, idx as u32, path);
         restore_one(
@@ -1306,14 +1327,7 @@ fn restore_all(
     paths: &[String],
     working_dir: &std::path::Path,
 ) -> bool {
-    let mut pending: Vec<usize> = Vec::new();
-    for (idx, path) in paths.iter().enumerate() {
-        let artifact_k = crate::cas_backend::artifact_key(cloud_k, idx as u32, path);
-        if !restore_one(ctx.backend, &artifact_k, path, working_dir, ctx.declared_outputs, None) {
-            pending.push(idx);
-        }
-    }
-    let restored = pending.into_iter().all(|idx| {
+    let restored = restore_two_pass(ctx, paths.len(), |idx| {
         let path = &paths[idx];
         let artifact_k = crate::cas_backend::artifact_key(cloud_k, idx as u32, path);
         restore_one(ctx.backend, &artifact_k, path, working_dir, ctx.declared_outputs, None)
