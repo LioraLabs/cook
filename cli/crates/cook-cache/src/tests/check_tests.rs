@@ -1454,7 +1454,7 @@ mod cold_probe_tests {
         let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
         let probe = cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).expect("fixed unit");
         b.insert_manifest(probe.cloud_key, manifest(vec!["a.o".into(), "b.o".into()]));
-        let (list, _) = restore_list(&b, &probe.cloud_key, &declared, &declared, None).unwrap();
+        let (list, _, _) = restore_list(&b, &probe.cloud_key, &declared, &declared, None).unwrap();
         assert_eq!(artifact_key(&probe.cloud_key, 0, &list[0]), probe.artifact_keys[0]);
         let from_list: Vec<_> = list.iter().enumerate().map(|(i, p)| artifact_key(&probe.cloud_key, i as u32, p)).collect();
         assert_eq!(from_list, probe.artifact_keys);
@@ -1630,6 +1630,51 @@ mod manifest_hit_tests {
         let ctx = RestoreCtx { backend: &bad, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
         let h = hit(&bad, &declared).ok().unwrap();
         assert!(!restore_manifest_hit(&ctx, &h, wd2.path()));
+        assert!(!wd2.path().join("b.o").exists(), "the mismatched bytes never reach the output path");
+    }
+
+    /// The ordinary fetch: the store rewrote `b.o`'s bytes and its sidecar
+    /// together, so only the manifest's recorded hash tells.
+    #[test]
+    fn fetch_by_key_refuses_bytes_the_manifest_does_not_record() {
+        let declared = ["a.o", "b.o"];
+        let fetch = |b: &Counting, wd: &std::path::Path| {
+            let ctx = RestoreCtx { backend: b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+            crate::fetch_by_key(&ctx, 1, 2, 3, &[9], &declared, wd, None, false)
+        };
+        let honest = counting();
+        publish(&honest, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"BB"))]);
+        let wd = tempfile::tempdir().unwrap();
+        assert!(fetch(&honest, wd.path()).is_some());
+
+        let tampered = counting();
+        publish(&tampered, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"not BB"))]);
+        let wd = tempfile::tempdir().unwrap();
+        assert!(fetch(&tampered, wd.path()).is_none());
+        assert!(!wd.path().join("b.o").exists(), "the tampered bytes never reach the output path");
+    }
+
+    /// A store cannot dodge the in-stream pin by changing an artifact's kind:
+    /// a link to another output, or an empty directory, where the manifest
+    /// records a file's hash is a miss.
+    #[test]
+    fn a_recorded_file_restored_as_a_link_or_a_directory_is_a_miss() {
+        let declared = ["a.o", "b.o"];
+        for (kind, target) in [("symlink", Some("a.o")), ("dir", None)] {
+            let b = counting();
+            publish(&b, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"BB"))]);
+            let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+            let key = crate::cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).unwrap().cloud_key;
+            let meta = fake_meta(Some(kind.into()), 0o755, target.map(String::from), b"");
+            b.inner.insert(artifact_key(&key, 1, "b.o"), Vec::new(), meta);
+            let wd = tempfile::tempdir().unwrap();
+            assert!(crate::fetch_by_key(&ctx, 1, 2, 3, &[9], &declared, wd.path(), None, false).is_none(), "{kind}");
+            assert!(std::fs::symlink_metadata(wd.path().join("b.o")).is_err(), "{kind} left at the output path");
+            let h = hit(&b, &declared).ok().unwrap();
+            let wd = tempfile::tempdir().unwrap();
+            assert!(!restore_manifest_hit(&ctx, &h, wd.path()), "{kind}");
+            assert!(std::fs::symlink_metadata(wd.path().join("b.o")).is_err(), "{kind} left at the output path");
+        }
     }
 
     #[test]

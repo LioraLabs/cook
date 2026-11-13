@@ -2740,15 +2740,14 @@ fn a_walked_hit_whose_artifact_does_not_match_its_manifest_is_rolled_back_with_i
     let b = LinkWorkspace::new(tmp.path(), "b");
     let (ran, hit) = b.build(&ctx);
 
-    // The tampered seed is not pre-decided and takes the ordinary fetch; the link, whose
-    // walked key was composed from the manifest's hash, is not served: it runs on what is on disk.
-    assert_eq!(ran, vec!["link".to_string()], "only the link rebuilds");
+    // The tampered seed is not pre-decided, and its ordinary fetch checks the same recorded
+    // hash, so it rebuilds; the link is then decided on the rebuilt seed by the ordinary pass.
+    assert_eq!(ran, vec!["s1".to_string()], "only the tampered seed rebuilds");
     assert_eq!(hit.len(), 3);
     // Four walked manifests, then the tampered seed's and the link's own lookups in the ordinary pass.
     assert_eq!(backend.read_order.lock().unwrap().matches('M').count(), 6);
-    let on_disk: String = (0..3).map(|i| std::fs::read_to_string(b.wd.join(format!("out/{i}.o"))).unwrap()).collect();
-    assert_eq!(b.game(), on_disk, "the link is built from the seeds as they are on disk");
-    assert_ne!(b.game(), a.game());
+    assert_eq!(std::fs::read_to_string(b.wd.join("out/1.o")).unwrap(), std::fs::read_to_string(a.wd.join("out/1.o")).unwrap());
+    assert_eq!(b.game(), a.game());
 }
 
 #[test]
@@ -2767,9 +2766,10 @@ fn a_locally_warm_build_never_starts_the_walk() {
 
 #[test]
 fn a_walked_hit_is_not_accepted_when_a_dependency_was_rejected_even_if_its_own_checks_pass() {
-    // seed -> mid -> top, each a `cp`. The seed's served artifact is tampered: the seed fails its
-    // restore, mid fails its input-hash check (out/1.o on disk is not what its key was composed
-    // from), but top's restore and input hashes verify, since out/2.o came from the store.
+    // seed -> mid -> top, each a `cp` after a seed that stamps the time, so a rebuilt seed differs
+    // from the published one. The seed's served artifact is tampered: the seed fails its restore
+    // (walk and ordinary fetch alike) and rebuilds, mid fails its input-hash check, but top's
+    // restore and input hashes verify, since out/2.o came from the store.
     let tmp = TempDir::new().unwrap();
     let (backend, ctx) = counting_rig(tmp.path());
     let build = |name: &str| {
@@ -2782,8 +2782,14 @@ fn a_walked_hit_is_not_accepted_when_a_dependency_was_rejected_even_if_its_own_c
         for (i, (from, to)) in [("src/1.s", "out/1.o"), ("out/1.o", "out/2.o"), ("out/2.o", "out/3.o")].into_iter().enumerate() {
             let recipe = format!("c{i}");
             managers.extend(empty_cache_managers(&recipe, &tmp.path().join(format!("idx-{name}"))));
-            let mut node =
-                cook_node_disposition(shell(&format!("cp {from} {to}")), &recipe, wd.clone(), vec![to], Default::default());
+            let stamp = if i == 0 { " && date +%s%N >> out/1.o" } else { "" };
+            let mut node = cook_node_disposition(
+                shell(&format!("mkdir -p out && cp {from} {to}{stamp}")),
+                &recipe,
+                wd.clone(),
+                vec![to],
+                Default::default(),
+            );
             node.cache_meta.as_mut().unwrap().inputs = vec![from.into()];
             let deps: Vec<usize> = prev.into_iter().collect();
             prev = Some(dag.add_node(node, &deps).unwrap());
@@ -2796,10 +2802,10 @@ fn a_walked_hit_is_not_accepted_when_a_dependency_was_rejected_even_if_its_own_c
 
     let (wd, hits) = build("b");
 
-    let mid = std::fs::read(wd.join("out/2.o")).unwrap();
-    assert_eq!(std::fs::read(wd.join("out/3.o")).unwrap(), mid, "top is built from the mid that is on disk");
-    assert_ne!(mid, b"seed 1\n", "the tampered seed reached mid");
-    assert_eq!(hits, 1, "only the seed's ordinary fetch is a hit; mid and top were not walked in");
+    let seed = std::fs::read(wd.join("out/1.o")).unwrap();
+    assert_eq!(std::fs::read(wd.join("out/2.o")).unwrap(), seed, "mid is built from the rebuilt seed");
+    assert_eq!(std::fs::read(wd.join("out/3.o")).unwrap(), seed, "top is built from the mid that is on disk");
+    assert_eq!(hits, 0, "nothing is a hit; mid and top were not walked in");
 }
 
 #[test]

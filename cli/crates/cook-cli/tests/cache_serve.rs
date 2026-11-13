@@ -1115,3 +1115,40 @@ fn skip_intermediates_leaves_only_the_final_output_and_a_later_plain_run_restore
     assert_eq!(std::fs::read(b.join("out/mid.txt")).unwrap(), std::fs::read(a.join("out/mid.txt")).unwrap());
     assert_eq!(std::fs::read(b.join("out/final.txt")).unwrap(), std::fs::read(a.join("out/final.txt")).unwrap());
 }
+
+// ── tampered artifacts ───────────────────────────────────────────────────────
+
+/// A token holder replaces a published artifact's bytes and, with them, the
+/// sidecar hash the store serves them by. Only the manifest's recorded hash
+/// tells: the walk and then the ordinary fetch both refuse the bytes, and B
+/// runs the real build.
+#[test]
+fn a_rewritten_artifact_is_a_miss_and_the_real_build_runs() {
+    let tmp = TempDir::new().unwrap();
+    let (_served, addr, _log) = start(&tmp);
+    let store = tmp.path().join("store");
+    let a = checkout(&tmp, "a", &addr, CP_UNIT, true);
+    run_in(&tmp, &a, &["build"]);
+
+    let path = manifests_in(&store).into_iter().next().expect("A published a manifest");
+    let m: cook_engine::cook_cache::DeterminantManifest = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let key: [u8; 32] = std::array::from_fn(|i| u8::from_str_radix(&m.key[2 * i..2 * i + 2], 16).unwrap());
+    let artifact = cook_engine::cook_cache::artifact_key(&key, 0, "out.txt");
+    let stem: String = artifact.iter().map(|b| format!("{b:02x}")).skip(1).collect();
+    for e in walkdir::WalkDir::new(&store).into_iter().flatten() {
+        let name = e.file_name().to_string_lossy();
+        if name == stem || name == format!("{stem}.meta.json") {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+    let mut forged = ArtifactMeta { recipe_namespace: m.recipe_namespace.clone(), output_path: "out.txt".into(), ..meta() };
+    client(&addr, TOKEN).put(&artifact, &mut &b"evil\n"[..], &mut forged).unwrap();
+
+    let b = checkout(&tmp, "b", &addr, CP_UNIT, true);
+    let why = run_in(&tmp, &b, &["why", "build", "--level", "unit", "--format", "json"]);
+    let why = String::from_utf8_lossy(&why.stdout);
+    assert!(why.contains("shared_miss") && !why.contains("shared_hit"), "cook why agrees:\n{why}");
+    let out = run_in(&tmp, &b, &["build"]);
+    assert_eq!(std::fs::read_to_string(b.join("out.txt")).unwrap(), "src-content\n");
+    assert_eq!(runs(&b, "build.runlog"), 1, "B ran the real build:\n{}", stderr_of(&out));
+}
