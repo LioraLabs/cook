@@ -1418,3 +1418,58 @@ fn restorable_refuses_absolute_and_escaping_paths_but_takes_unit_relative_ones()
         assert!(crate::restorable(ok), "{ok}");
     }
 }
+
+mod cold_probe_tests {
+    use super::FakeBackend;
+    use crate::cas_backend::{artifact_key, DeterminantManifest};
+    use crate::{cold_probe, restore_list, RestoreCtx};
+    use cook_contracts::DiscoveredInputs;
+
+    fn manifest(output_paths: Vec<String>) -> DeterminantManifest {
+        DeterminantManifest {
+            schema_version: crate::CACHE_VERSION,
+            recipe_namespace: "ns".into(),
+            key: "deadbeef".into(),
+            command_hash: 1,
+            env_contribution: 2,
+            seal_contribution: 3,
+            inputs: Default::default(),
+            output_paths,
+            empty_dir_outputs: Vec::new(),
+            consulted_env: Default::default(),
+            sealed_probes: Default::default(),
+            observation: None,
+        }
+    }
+
+    /// A fixed unit's published manifest restores `(0, output_paths[0])` first,
+    /// which is the artifact the probe's first key names: absent artifact 0
+    /// means every candidate restore fails.
+    #[test]
+    fn the_probes_first_artifact_is_the_first_entry_of_a_published_restore_list() {
+        let b = FakeBackend::default();
+        let declared = ["a.o", "b.o"];
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared };
+        let probe = cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).expect("fixed unit");
+        b.insert_manifest(probe.cloud_key, manifest(vec!["a.o".into(), "b.o".into()]));
+        let (list, _) = restore_list(&b, &probe.cloud_key, &declared, &declared, None).unwrap();
+        assert_eq!(artifact_key(&probe.cloud_key, 0, &list[0]), probe.artifact_keys[0]);
+        let from_list: Vec<_> = list.iter().enumerate().map(|(i, p)| artifact_key(&probe.cloud_key, i as u32, p)).collect();
+        assert_eq!(from_list, probe.artifact_keys);
+    }
+
+    #[test]
+    fn only_a_unit_fetched_by_one_key_with_a_fixed_list_is_probed() {
+        let b = FakeBackend::default();
+        let lit = ["a.o"];
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &lit };
+        let di = DiscoveredInputs { from: "a.d".into(), format: "make".into() };
+        assert!(cold_probe(&ctx, 1, 2, 3, &[], &lit, None, false).is_some());
+        assert!(cold_probe(&ctx, 1, 2, 3, &[], &[], None, false).is_none());
+        assert!(cold_probe(&ctx, 1, 2, 3, &[], &lit, Some(&di), false).is_none());
+        assert!(cold_probe(&ctx, 1, 2, 3, &[], &lit, None, true).is_none());
+        let glob = ["*.o"];
+        let gctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &glob };
+        assert!(cold_probe(&gctx, 1, 2, 3, &[], &["a.o"], None, false).is_none());
+    }
+}

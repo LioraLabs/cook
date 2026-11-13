@@ -1390,6 +1390,190 @@ pub fn execute_dag(
         1
     }
 
+
+    /// The cache keys one `batch_query` reported absent, answered `None` without
+    /// a request; everything else is forwarded.
+    struct KnownAbsent {
+        inner: Arc<dyn cook_cache::CacheBackend>,
+        artifacts: std::collections::BTreeSet<cook_cache::CloudKey>,
+        manifests: std::collections::BTreeSet<cook_cache::CloudKey>,
+    }
+
+    impl cook_cache::CacheBackend for KnownAbsent {
+        fn batch_query(&self, keys: &[cook_cache::CloudKey]) -> cook_cache::BackendResult<std::collections::BTreeSet<cook_cache::CloudKey>> {
+            self.inner.batch_query(keys)
+        }
+        fn get(&self, key: &cook_cache::CloudKey) -> cook_cache::BackendResult<Option<Box<dyn std::io::Read + Send>>> {
+            if self.artifacts.contains(key) { return Ok(None); }
+            self.inner.get(key)
+        }
+        fn get_with_meta(
+            &self,
+            key: &cook_cache::CloudKey,
+        ) -> cook_cache::BackendResult<Option<(Box<dyn std::io::Read + Send>, ArtifactMeta)>> {
+            if self.artifacts.contains(key) { return Ok(None); }
+            self.inner.get_with_meta(key)
+        }
+        fn put(
+            &self,
+            key: &cook_cache::CloudKey,
+            reader: &mut dyn std::io::Read,
+            meta: &mut ArtifactMeta,
+        ) -> cook_cache::BackendResult<()> {
+            self.inner.put(key, reader, meta)
+        }
+        fn delete(&self, key: &cook_cache::CloudKey) -> cook_cache::BackendResult<()> {
+            self.inner.delete(key)
+        }
+        fn health(&self) -> cook_cache::BackendResult<()> {
+            self.inner.health()
+        }
+        fn put_manifest(&self, key: &cook_cache::CloudKey, manifest: &DeterminantManifest) -> cook_cache::BackendResult<()> {
+            self.inner.put_manifest(key, manifest)
+        }
+        fn get_manifest(&self, key: &cook_cache::CloudKey) -> cook_cache::BackendResult<Option<DeterminantManifest>> {
+            if self.manifests.contains(key) { return Ok(None); }
+            self.inner.get_manifest(key)
+        }
+    }
+
+    /// One `batch_query` over the artifact keys of every eligible unit whose
+    /// cold fetch is a plain fixed-output lookup ([`cook_cache::cold_probe`]
+    /// decides which and which keys), so a miss costs one request for the
+    /// whole level instead of a manifest and an artifact probe each. `None`
+    /// (use `cache_ctx` as is) when fewer than two units qualify or the query
+    /// fails; a unit the probe does not recognise is simply absent from it and
+    /// takes the ordinary path. A manifest is skipped when artifact 0 is
+    /// absent: see `cold_probe` for why that is exact.
+    fn known_absent_context(
+        dag: &Dag<WorkNode>,
+        eligible: &[usize],
+        cache_managers: &BTreeMap<String, Arc<ThreadSafeCacheManager>>,
+        cache_ctx: &CacheContext,
+        probe_store: &cook_probe::store::ProbeValueStore,
+    ) -> Option<CacheContext> {
+        let mut units: Vec<cook_cache::ColdProbe> = Vec::new();
+        for &id in eligible {
+            let wn = dag.node(id).payload();
+            let (Some(meta), Some(cm)) = (wn.cache_meta.as_ref(), cache_managers.get(&wn.recipe_name)) else {
+                continue;
+            };
+            if meta.sharing.is_local()
+                || cook_contracts::cache::record::cacheability(Some(meta)) != cook_contracts::cache::record::Cacheability::Artifacts
+            {
+                continue;
+            }
+            // A unit with a local entry is likely a local hit: its inputs are
+            // not hashed here.
+            let identity = cook_contracts::cache::local_key::producing_identity(&meta.output_paths)
+                .unwrap_or_default();
+            if cm.lookup_step(&meta.recipe_name, &meta.cache_key, &identity).entry.is_some() {
+                continue;
+            }
+            // Same inputs and seal `check_node_cache` composes its key from.
+            // shortcut: inputs of a locally-cold unit are hashed twice (here
+            // and in the check); upgrade if hashing shows in profiles.
+            let resolved = cook_cache::resolve_declared_inputs(&meta.inputs, &meta.consumes, &wn.working_dir);
+            let refs: Vec<&str> = resolved.iter().map(String::as_str).collect();
+            let Some(hashes) = cook_cache::hash_input_paths(&refs, &wn.working_dir) else { continue };
+            let seal = crate::seal::seal_contribution(&meta.seal_keys, &probe_store.for_recipe(&wn.recipe_name));
+            let namespace = recipe_namespace(&meta.project_id, &meta.cookfile_path, &meta.recipe_name);
+            let declared: Vec<&str> = meta.output_paths.iter().map(String::as_str).collect();
+            let ctx = RestoreCtx {
+                backend: cache_ctx.backend.as_ref(),
+                recipe_namespace: &namespace,
+                declared_outputs: &declared,
+            };
+            if let Some(probe) = cook_cache::cold_probe(
+                &ctx,
+                meta.command_hash,
+                meta.env_contribution,
+                seal,
+                &hashes,
+                &declared,
+                meta.discovered_inputs.as_ref(),
+                wn.payload.as_ref().is_some_and(WorkPayload::evaluates_lua),
+            ) {
+                units.push(probe);
+            }
+        }
+        if units.len() < 2 {
+            return None;
+        }
+        let asked: Vec<[u8; 32]> = units.iter().flat_map(|u| u.artifact_keys.iter().copied()).collect();
+        let present = match cache_ctx.backend.batch_query(&asked) {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!("shared cache presence query failed, checking units one by one: {e}");
+                return None;
+            }
+        };
+        let artifacts: std::collections::BTreeSet<_> = asked.iter().filter(|k| !present.contains(*k)).copied().collect();
+        let manifests = units
+            .iter()
+            .filter(|u| artifacts.contains(&u.artifact_keys[0]))
+            .map(|u| u.cloud_key)
+            .collect();
+        Some(CacheContext {
+            backend: Arc::new(KnownAbsent { inner: cache_ctx.backend.clone(), artifacts, manifests }),
+            ..cache_ctx.clone()
+        })
+    }
+
+    /// Whether `process_ready` sends this node to the generic cache check
+    /// (the `Some(payload)` arm) rather than an arm of its own. `decide_ready`
+    /// decides exactly these nodes; the drift tripwire at the end of
+    /// `execute_dag` catches this and that match disagreeing.
+    fn reaches_generic_cache_check(work_node: &WorkNode) -> bool {
+        !work_node.is_test()
+            && !matches!(
+                work_node.payload,
+                None | Some(WorkPayload::Interactive { .. })
+                    | Some(WorkPayload::LuaChunk { is_chore: true, .. })
+                    | Some(WorkPayload::Probe { .. })
+            )
+    }
+
+    /// Decide the cache check of every eligible node in `ids` concurrently.
+    /// Eligible is what `process_ready`'s generic arm passes to
+    /// `check_node_cache` ([`reaches_generic_cache_check`]), minus cancelled
+    /// nodes; the rest is decided serially by `process_ready` as before.
+    fn decide_ready(
+        dag: &Dag<WorkNode>,
+        ids: &[usize],
+        cancelled: &[bool],
+        cache_managers: &BTreeMap<String, Arc<ThreadSafeCacheManager>>,
+        cache_ctx: &CacheContext,
+        probe_store: &cook_probe::store::ProbeValueStore,
+        published: &Published,
+    ) -> BTreeMap<usize, CacheDecision> {
+        let eligible: Vec<usize> = ids
+            .iter()
+            .copied()
+            .filter(|&id| !cancelled[id] && reaches_generic_cache_check(dag.node(id).payload()))
+            .collect();
+        if eligible.len() < 2 {
+            return BTreeMap::new();
+        }
+        let pruned = known_absent_context(dag, &eligible, cache_managers, cache_ctx, probe_store);
+        let cache_ctx = pruned.as_ref().unwrap_or(cache_ctx);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out = std::sync::Mutex::new(BTreeMap::new());
+        std::thread::scope(|s| {
+            // Lookups share the publish's request bound (and its idle connections).
+            for _ in 0..cook_cache::cloud_backend::MAX_IN_FLIGHT.min(eligible.len()) {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&id) = eligible.get(i) else { break };
+                    let _permit = published.gate.enter();
+                    let d = check_node_cache(dag.node(id).payload(), cache_managers, cache_ctx, probe_store);
+                    out.lock().unwrap().insert(id, d);
+                });
+            }
+        });
+        out.into_inner().unwrap()
+    }
+
     // ----- helper: process a newly-ready node -----
     // Returns how many work items were submitted to the pool.
     #[allow(clippy::too_many_arguments)]
@@ -1414,6 +1598,8 @@ pub fn execute_dag(
         published: &Published,
         // Nodes that hit the cache this run and may need publishing.
         backfill: &mut Vec<usize>,
+        // Cache decisions already taken for this batch by `decide_ready`.
+        decided: &mut BTreeMap<usize, CacheDecision>,
     ) -> usize {
         if cancelled[id] {
             *finished += 1;
@@ -1444,6 +1630,9 @@ pub fn execute_dag(
                 *finished += 1;
                 let newly_ready = dag.complete(id);
                 let mut submitted = 0;
+                decided.extend(decide_ready(
+                    dag, &newly_ready, cancelled, cache_managers, cache_ctx, &pool.probe_value_store(), published,
+                ));
                 for nid in newly_ready {
                     submitted += process_ready(
                         dag,
@@ -1463,6 +1652,7 @@ pub fn execute_dag(
                         probe_units_by_node,
                         published,
                         backfill,
+                        decided,
                     );
                 }
                 submitted
@@ -1733,6 +1923,7 @@ pub fn execute_dag(
                                     probe_units_by_node,
                                     published,
                                     backfill,
+                                    decided,
                                 );
                             }
                             return submitted;
@@ -1888,6 +2079,7 @@ pub fn execute_dag(
                                         probe_units_by_node,
                                         published,
                                         backfill,
+                                        decided,
                                     );
                                 }
                                 return submitted;
@@ -1985,12 +2177,9 @@ pub fn execute_dag(
             Some(payload) => {
                 // Check cache before executing.
                 // COOK-162: `pinned` cold-miss aborts the node like a failed step.
-                let miss_cause = match check_node_cache(
-                    work_node,
-                    cache_managers,
-                    cache_ctx,
-                    &pool.probe_value_store(),
-                ) {
+                let miss_cause = match decided.remove(&id).unwrap_or_else(|| {
+                    check_node_cache(work_node, cache_managers, cache_ctx, &pool.probe_value_store())
+                }) {
                     CacheDecision::Hit { shared } => {
                         if !shared {
                             note_backfill(backfill, id, work_node, cache_ctx);
@@ -2059,6 +2248,9 @@ pub fn execute_dag(
                         *finished += 1;
                         let newly_ready = dag.complete(id);
                         let mut submitted = 0;
+                        decided.extend(decide_ready(
+                            dag, &newly_ready, cancelled, cache_managers, cache_ctx, &pool.probe_value_store(), published,
+                        ));
                         for nid in newly_ready {
                             submitted += process_ready(
                                 dag,
@@ -2078,6 +2270,7 @@ pub fn execute_dag(
                                 probe_units_by_node,
                                 published,
                                 backfill,
+                                decided,
                             );
                         }
                         return submitted;
@@ -2135,6 +2328,10 @@ pub fn execute_dag(
 
     // ----- Seed: initial ready nodes -----
     let initial = dag.initial_ready();
+    let mut decided = BTreeMap::new();
+    decided.extend(decide_ready(
+        &dag, &initial, &cancelled, &cache_managers, &cache_ctx, &pool.probe_value_store(), published,
+    ));
     for id in initial {
         pending += process_ready(
             &dag,
@@ -2154,6 +2351,7 @@ pub fn execute_dag(
             probe_units_by_node,
             published,
             &mut backfill_ids,
+            &mut decided,
         );
     }
 
@@ -2434,6 +2632,7 @@ pub fn execute_dag(
                             probe_units_by_node,
                             published,
                             &mut backfill_ids,
+                            &mut decided,
                         );
                     }
                 }
@@ -2698,6 +2897,7 @@ pub fn execute_dag(
                                 probe_units_by_node,
                                 published,
                                 &mut backfill_ids,
+                                &mut decided,
                             );
                         }
                     } else {
@@ -2912,6 +3112,9 @@ pub fn execute_dag(
             }
 
             let newly_ready = dag.complete(result.id);
+            decided.extend(decide_ready(
+                &dag, &newly_ready, &cancelled, &cache_managers, &cache_ctx, &pool.probe_value_store(), published,
+            ));
             for id in newly_ready {
                 pending += process_ready(
                     &dag,
@@ -2931,6 +3134,7 @@ pub fn execute_dag(
                     probe_units_by_node,
                     published,
                     &mut backfill_ids,
+                    &mut decided,
                 );
             }
         } else {
@@ -3097,6 +3301,7 @@ pub fn execute_dag(
                         probe_units_by_node,
                         published,
                         &mut backfill_ids,
+                        &mut decided,
                     );
                 }
             } else {
@@ -3133,6 +3338,9 @@ pub fn execute_dag(
         }
     }
 
+    // A decision no node consumed means `reaches_generic_cache_check` and
+    // `process_ready`'s match disagree, and a check ran for a node it should not have.
+    debug_assert!(decided.is_empty(), "cache decisions never consumed, for nodes {:?}", decided.keys().collect::<Vec<_>>());
     let probe_store = pool.probe_value_store();
     pool.shutdown();
     // Flush cache updates to disk

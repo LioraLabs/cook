@@ -1024,15 +1024,7 @@ pub fn fetch_by_key(
     if output_paths.is_empty() {
         return None;
     }
-    let declared_key = crate::cas_backend::cloud_key(&crate::cas_backend::CloudKeyInputs {
-        schema_version: CACHE_VERSION,
-        recipe_namespace: ctx.recipe_namespace,
-        command_hash,
-        env_contribution,
-        seal_contribution,
-        declared_outputs: ctx.declared_outputs,
-        sorted_input_content_hashes, // declared-only, exactly as passed
-    });
+    let declared_key = unit_cloud_key(ctx, command_hash, env_contribution, seal_contribution, sorted_input_content_hashes); // declared-only, exactly as passed
     // Candidate discovered-input sets. A unit without discovered_inputs has
     // exactly one candidate: the empty set (full key == declared key).
     let candidates: Vec<Vec<String>> = match discovered_inputs {
@@ -1077,15 +1069,7 @@ pub fn fetch_by_key(
             }
             full_hashes.sort();
         }
-        let cloud_k = crate::cas_backend::cloud_key(&crate::cas_backend::CloudKeyInputs {
-            schema_version: CACHE_VERSION,
-            recipe_namespace: ctx.recipe_namespace,
-            command_hash,
-            env_contribution,
-            seal_contribution,
-            declared_outputs: ctx.declared_outputs,
-            sorted_input_content_hashes: &full_hashes,
-        });
+        let cloud_k = unit_cloud_key(ctx, command_hash, env_contribution, seal_contribution, &full_hashes);
         let depfile = discovered_inputs.map(|di| di.from.as_str());
         let Some((restore_list, observation)) =
             restore_list(ctx.backend, &cloud_k, ctx.declared_outputs, output_paths, depfile)
@@ -1102,6 +1086,79 @@ pub fn fetch_by_key(
         }
     }
     None
+}
+
+/// The cloud key `fetch_by_key` and [`cold_probe`] compose; one place so they cannot drift.
+fn unit_cloud_key(
+    ctx: &RestoreCtx,
+    command_hash: u64,
+    env_contribution: u64,
+    seal_contribution: u64,
+    sorted_input_content_hashes: &[u64],
+) -> crate::cas_backend::CloudKey {
+    crate::cas_backend::cloud_key(&crate::cas_backend::CloudKeyInputs {
+        schema_version: CACHE_VERSION,
+        recipe_namespace: ctx.recipe_namespace,
+        command_hash,
+        env_contribution,
+        seal_contribution,
+        declared_outputs: ctx.declared_outputs,
+        sorted_input_content_hashes,
+    })
+}
+
+/// What a cold [`fetch_by_key`] would read for a unit it probes by exactly one key.
+pub struct ColdProbe {
+    /// The key whose manifest `fetch_by_key` reads.
+    pub cloud_key: crate::cas_backend::CloudKey,
+    /// The artifact keys of the caller-list restore, in index order.
+    pub artifact_keys: Vec<crate::cas_backend::CloudKey>,
+}
+
+/// The keys a cold `fetch_by_key` with these arguments would read, so a caller
+/// can learn from one presence query that it will miss. `Some` only when
+/// `fetch_by_key` probes exactly one candidate key with the caller's fixed
+/// list: outputs given, no discovered inputs, no module loading, and every
+/// declared output a literal ([`caller_list_is_fixed`]); `None` otherwise.
+///
+/// The index-0 rule: literal outputs resolve verbatim in declared order at
+/// publish, so any honest manifest's restore list starts with
+/// `(0, output_paths[0])`, the same artifact `artifact_keys[0]` names. When
+/// that artifact is absent every candidate restore (manifest list or caller
+/// list) fails on its first read, so `fetch_by_key` returns `None` whether or
+/// not the manifest exists, and the manifest read may be skipped.
+#[allow(clippy::too_many_arguments)]
+pub fn cold_probe(
+    ctx: &RestoreCtx,
+    command_hash: u64,
+    env_contribution: u64,
+    seal_contribution: u64,
+    sorted_input_content_hashes: &[u64],
+    output_paths: &[&str],
+    discovered_inputs: Option<&cook_contracts::DiscoveredInputs>,
+    may_load_modules: bool,
+) -> Option<ColdProbe> {
+    if output_paths.is_empty()
+        || discovered_inputs.is_some()
+        || may_load_modules
+        || !caller_list_is_fixed(ctx.declared_outputs, None)
+    {
+        return None;
+    }
+    let cloud_key = unit_cloud_key(ctx, command_hash, env_contribution, seal_contribution, sorted_input_content_hashes);
+    let artifact_keys = output_paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| crate::cas_backend::artifact_key(&cloud_key, i as u32, p))
+        .collect();
+    Some(ColdProbe { cloud_key, artifact_keys })
+}
+
+/// Whether the caller's own output list is the whole restore list when no
+/// manifest supplies one: no depfile adds outputs and no declared output is a
+/// pattern or directory that resolves to more.
+pub fn caller_list_is_fixed(declared_outputs: &[&str], depfile: Option<&str>) -> bool {
+    depfile.is_none() && !declared_outputs.iter().any(|s| cook_contracts::pathlaw::is_terminal_output(s))
 }
 
 /// The list of outputs to restore for one candidate key, and the observation
@@ -1125,8 +1182,7 @@ pub fn restore_list(
     {
         return Some((list, m.observation));
     }
-    let fixed = depfile.is_none() && !declared_outputs.iter().any(|s| cook_contracts::pathlaw::is_terminal_output(s));
-    fixed.then(|| (caller_outputs.iter().map(|s| (*s).to_string()).collect(), None))
+    caller_list_is_fixed(declared_outputs, depfile).then(|| (caller_outputs.iter().map(|s| (*s).to_string()).collect(), None))
 }
 
 /// The outputs a key's determinant manifest says to restore, in publish index

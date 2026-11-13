@@ -695,3 +695,38 @@ fn cloud_backend_get_manifest_retries_a_body_cut_short_by_the_transport() {
     cut.assert();
     whole.assert();
 }
+
+#[test]
+fn cloud_backend_batch_query_splits_into_requests_of_the_worker_cap_and_unions_them() {
+    let mut server = mockito::Server::new();
+    let keys: Vec<_> = (0..crate::cloud_backend::MAX_BATCH_QUERY_KEYS as u32 + 1)
+        .map(|i| {
+            let mut k = [0u8; 32];
+            k[..4].copy_from_slice(&i.to_le_bytes());
+            k
+        })
+        .collect();
+    let first = keys[0];
+    let last = keys[keys.len() - 1];
+    let m = server
+        .mock("POST", "/v1/artifacts/batch_query")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({ "present": [hex::encode(first)] }).to_string())
+        .expect(1)
+        .create();
+    let m2 = server
+        .mock("POST", "/v1/artifacts/batch_query")
+        .match_body(mockito::Matcher::Regex(hex::encode(last)))
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(serde_json::json!({ "present": [hex::encode(last)] }).to_string())
+        .expect(1)
+        .create();
+    let backend = make_backend(&server.url(), 0);
+    let hits = backend.batch_query(&keys).expect("batch_query");
+    assert_eq!(hits.len(), 2);
+    assert!(hits.contains(&first) && hits.contains(&last));
+    m.assert();
+    m2.assert();
+}

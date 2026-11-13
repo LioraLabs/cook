@@ -1887,6 +1887,47 @@ fn a_producing_unit_still_publishes() {
 struct CountingBackend {
     inner: cook_cache::backend::LocalBackend,
     queries: std::sync::Mutex<Vec<Vec<cook_cache::CloudKey>>>,
+    /// Milliseconds every read call sleeps, standing in for network latency.
+    delay_ms: std::sync::atomic::AtomicU64,
+    /// Reads served, by method.
+    gets: std::sync::atomic::AtomicU64,
+    get_with_metas: std::sync::atomic::AtomicU64,
+    get_manifests: std::sync::atomic::AtomicU64,
+    /// Makes `batch_query` fail, as an unreachable store would.
+    fail_queries: std::sync::atomic::AtomicBool,
+    /// Lagged calls inside `lag` now, and the most there have been at once.
+    in_flight: std::sync::atomic::AtomicUsize,
+    peak_in_flight: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingBackend {
+    fn new(dir: std::path::PathBuf) -> Self {
+        Self {
+            inner: cook_cache::backend::LocalBackend::new(dir),
+            queries: Default::default(),
+            delay_ms: Default::default(),
+            gets: Default::default(),
+            get_with_metas: Default::default(),
+            get_manifests: Default::default(),
+            fail_queries: Default::default(),
+            in_flight: Default::default(),
+            peak_in_flight: Default::default(),
+        }
+    }
+    fn count(c: &std::sync::atomic::AtomicU64) {
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn reads(&self) -> [u64; 3] {
+        [&self.gets, &self.get_with_metas, &self.get_manifests].map(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    fn lag(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+        self.peak_in_flight.fetch_max(now, SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(self.delay_ms.load(SeqCst)));
+        self.in_flight.fetch_sub(1, SeqCst);
+    }
 }
 
 impl cook_cache::CacheBackend for CountingBackend {
@@ -1895,18 +1936,26 @@ impl cook_cache::CacheBackend for CountingBackend {
         keys: &[cook_cache::CloudKey],
     ) -> cook_cache::BackendResult<std::collections::BTreeSet<cook_cache::CloudKey>> {
         self.queries.lock().unwrap().push(keys.to_vec());
+        self.lag();
+        if self.fail_queries.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(cook_cache::BackendError::Transient("store unreachable".into()));
+        }
         self.inner.batch_query(keys)
     }
     fn get(
         &self,
         key: &cook_cache::CloudKey,
     ) -> cook_cache::BackendResult<Option<Box<dyn std::io::Read + Send>>> {
+        Self::count(&self.gets);
+        self.lag();
         self.inner.get(key)
     }
     fn get_with_meta(
         &self,
         key: &cook_cache::CloudKey,
     ) -> cook_cache::BackendResult<Option<(Box<dyn std::io::Read + Send>, cook_cache::ArtifactMeta)>> {
+        Self::count(&self.get_with_metas);
+        self.lag();
         self.inner.get_with_meta(key)
     }
     fn put(
@@ -1934,6 +1983,8 @@ impl cook_cache::CacheBackend for CountingBackend {
         &self,
         key: &cook_cache::CloudKey,
     ) -> cook_cache::BackendResult<Option<cook_cache::backend::DeterminantManifest>> {
+        Self::count(&self.get_manifests);
+        self.lag();
         self.inner.get_manifest(key)
     }
 }
@@ -1949,10 +2000,7 @@ fn queries_of_a_run_of_two_hits(publish_second: bool) -> Vec<Vec<cook_cache::Clo
         m.extend(empty_cache_managers("two", tmp.path()));
         m
     };
-    let backend = Arc::new(CountingBackend {
-        inner: cook_cache::backend::LocalBackend::new(tmp.path().join("cloud")),
-        queries: Default::default(),
-    });
+    let backend = Arc::new(CountingBackend::new(tmp.path().join("cloud")));
     let ctx = |publish_enabled| {
         Arc::new(CacheContext {
             denylist: Arc::new(cook_cache::EnvDenylist::baseline()),
@@ -1964,7 +2012,11 @@ fn queries_of_a_run_of_two_hits(publish_second: bool) -> Vec<Vec<cook_cache::Clo
             replay_logs: false,
         })
     };
-    for publish in [false, publish_second] {
+    for (run, publish) in [false, publish_second].into_iter().enumerate() {
+        if run == 1 {
+            // The cold first run's own presence query is not under test.
+            backend.queries.lock().unwrap().clear();
+        }
         let mut dag = Dag::new();
         for (recipe, out) in [("one", "o1.txt"), ("two", "o2.txt")] {
             let mut node = cook_node_disposition(
@@ -2005,6 +2057,140 @@ fn local_hits_are_backfilled_with_one_presence_query() {
 #[test]
 fn local_hits_make_no_presence_query_when_publish_is_off() {
     assert!(queries_of_a_run_of_two_hits(false).is_empty());
+}
+
+/// A counting backend over a local store, and the context that uses it.
+fn counting_rig(tmp: &std::path::Path) -> (Arc<CountingBackend>, Arc<CacheContext>) {
+    let backend = Arc::new(CountingBackend::new(tmp.join("cloud")));
+    let ctx = Arc::new(CacheContext {
+        denylist: Arc::new(cook_cache::EnvDenylist::baseline()),
+        backend: backend.clone(),
+        cloud_config: Arc::new(cook_cache::cloud_config::CloudConfig::default()),
+        project_root: tmp.to_path_buf(),
+        project_id: "test".to_string(),
+        publish_enabled: true,
+        replay_logs: false,
+    });
+    (backend, ctx)
+}
+
+/// Run ten independent producing units (`o{n}.txt`, each appending to
+/// `ran.log` when it runs) with a fresh local index named `index`.
+fn run_ten_units(wd: &std::path::Path, tmp: &std::path::Path, ctx: &Arc<CacheContext>, index: &str) {
+    let mut managers = BTreeMap::new();
+    let mut dag = Dag::new();
+    for n in 0..10 {
+        let recipe = format!("r{n}");
+        managers.extend(empty_cache_managers(&recipe, &tmp.join(index)));
+        let out = format!("o{n}.txt");
+        let mut node = cook_node_disposition(
+            shell(&format!("echo {n} > {out}; echo ran >> ran.log")),
+            &recipe,
+            wd.to_path_buf(),
+            vec![out.as_str()],
+            Default::default(),
+        );
+        node.cache_meta.as_mut().unwrap().inputs = vec!["in.txt".into()];
+        dag.add_node(node, &[]).unwrap();
+    }
+    execute_dag(
+        dag,
+        1,
+        managers,
+        None,
+        ctx.clone(),
+        &[],
+        &BTreeMap::new(),
+        std::sync::Arc::new(BTreeMap::new()),
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap();
+}
+
+fn ran_count(wd: &std::path::Path) -> usize {
+    std::fs::read_to_string(wd.join("ran.log")).map_or(0, |s| s.lines().count())
+}
+
+fn remove_ten_outputs(wd: &std::path::Path) {
+    for n in 0..10 {
+        std::fs::remove_file(wd.join(format!("o{n}.txt"))).unwrap();
+    }
+}
+
+/// Ten independent units restored from a cold local index over a slow shared
+/// store: the lookups overlap (at most the pool's 8 at once).
+#[test]
+fn a_ready_batch_probes_the_shared_store_concurrently() {
+    let (wd, tmp) = tmp_dir();
+    std::fs::write(wd.join("in.txt"), "x").unwrap();
+    let (backend, ctx) = counting_rig(tmp.path());
+    run_ten_units(&wd, tmp.path(), &ctx, "cold-1");
+    assert_eq!(ran_count(&wd), 10);
+    remove_ten_outputs(&wd);
+
+    backend.delay_ms.store(25, std::sync::atomic::Ordering::Relaxed);
+    run_ten_units(&wd, tmp.path(), &ctx, "cold-2");
+
+    for n in 0..10 {
+        assert_eq!(std::fs::read_to_string(wd.join(format!("o{n}.txt"))).unwrap().trim(), n.to_string());
+    }
+    assert_eq!(ran_count(&wd), 10, "no unit ran again");
+    let peak = backend.peak_in_flight.load(std::sync::atomic::Ordering::SeqCst);
+    assert!((2..=8).contains(&peak), "lookups overlap, bounded by the pool of 8; peak in flight was {peak}");
+}
+
+/// Ten misses against an empty store cost one presence query and no reads.
+#[test]
+fn a_levels_misses_cost_one_presence_query() {
+    let (wd, tmp) = tmp_dir();
+    std::fs::write(wd.join("in.txt"), "x").unwrap();
+    let (backend, ctx) = counting_rig(tmp.path());
+    run_ten_units(&wd, tmp.path(), &ctx, "cold");
+
+    let q = backend.queries.lock().unwrap().clone();
+    assert_eq!(q.len(), 1, "one batch_query for the level, got {}", q.len());
+    assert_eq!(q[0].len(), 10);
+    assert_eq!(backend.reads(), [0, 0, 0], "no get, get_with_meta or get_manifest");
+    assert_eq!(ran_count(&wd), 10, "every unit ran");
+    for n in 0..10 {
+        assert!(wd.join(format!("o{n}.txt")).exists());
+    }
+}
+
+/// Warm store, cold index: the presence query finds every unit, so each is
+/// still restored (nothing re-runs), with or without the query working.
+fn warm_restore_hits_all(fail_queries: bool) -> Vec<Vec<cook_cache::CloudKey>> {
+    let (wd, tmp) = tmp_dir();
+    std::fs::write(wd.join("in.txt"), "x").unwrap();
+    let (backend, ctx) = counting_rig(tmp.path());
+    run_ten_units(&wd, tmp.path(), &ctx, "cold-1");
+    remove_ten_outputs(&wd);
+    backend.queries.lock().unwrap().clear();
+    backend.fail_queries.store(fail_queries, std::sync::atomic::Ordering::Relaxed);
+
+    run_ten_units(&wd, tmp.path(), &ctx, "cold-2");
+    for n in 0..10 {
+        assert_eq!(std::fs::read_to_string(wd.join(format!("o{n}.txt"))).unwrap().trim(), n.to_string());
+    }
+    assert_eq!(ran_count(&wd), 10, "no unit ran again");
+    let q = backend.queries.lock().unwrap().clone();
+    q
+}
+
+#[test]
+fn a_warm_level_still_hits_after_the_presence_query() {
+    let q = warm_restore_hits_all(false);
+    // The lookup's query only: a hit the store served is not backfilled.
+    assert_eq!(q.len(), 1, "got {} queries", q.len());
+    assert_eq!(q[0].len(), 10, "the lookup query carries every unit's artifact key");
+}
+
+#[test]
+fn a_failed_presence_query_falls_back_to_per_unit_checks() {
+    let q = warm_restore_hits_all(true);
+    // The failed lookup query only: it is not retried, and store-served hits are not backfilled.
+    assert_eq!(q.len(), 1, "the lookup query is not retried, got {}", q.len());
 }
 
 // ---------------------------------------------------------------------------
