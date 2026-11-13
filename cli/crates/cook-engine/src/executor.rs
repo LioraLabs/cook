@@ -1475,7 +1475,7 @@ pub fn execute_dag(
                 continue;
             }
             // shortcut: a locally-cold unit's inputs are hashed here and again
-            // in `check_node_cache` (a walkable seed the walk does not serve,
+            // in `check_node_cache` (a walkable unit the walk does not serve,
             // a third time in the walk); upgrade by carrying the hashes to the
             // check if hashing shows in profiles.
             let Some(inputs) = unit_inputs(wn, meta, probe_store, |_| None) else { continue };
@@ -1595,16 +1595,17 @@ pub fn execute_dag(
 
     /// Decide the cache check of every eligible node in `ids` concurrently,
     /// except those already in `decided`. Eligible is [`decidable`]; the rest
-    /// is decided serially by `process_ready` as before. `seeded` is the seed
-    /// level's already-prepared context: decide with it and compute no other.
-    /// `None` computes the known-absent context for this level here.
+    /// is decided serially by `process_ready` as before. The warm walk runs
+    /// first over the batch (and whatever it admits downstream); one
+    /// known-absent context for the batch serves the walk's first level and
+    /// the ordinary decision of the rest, which also skips the manifests the
+    /// walk found absent.
     #[allow(clippy::too_many_arguments)]
     fn decide_ready(
         dag: &Dag<WorkNode>,
         ids: &[usize],
         cancelled: &[bool],
         decided: &BTreeMap<usize, CacheDecision>,
-        seeded: Option<&CacheContext>,
         cache_managers: &BTreeMap<String, Arc<ThreadSafeCacheManager>>,
         cache_ctx: &CacheContext,
         probe_store: &cook_probe::store::ProbeValueStore,
@@ -1614,22 +1615,27 @@ pub fn execute_dag(
             .into_iter()
             .filter(|id| !decided.contains_key(id))
             .collect();
-        if eligible.is_empty() || (seeded.is_none() && eligible.len() < 2) {
+        if eligible.is_empty() {
             return BTreeMap::new();
         }
+        let level0 = (eligible.len() >= 2)
+            .then(|| known_absent_context(dag, &eligible, cache_managers, cache_ctx, probe_store))
+            .flatten();
+        let level0_ctx = level0.as_ref().unwrap_or(cache_ctx);
+        let (mut out, absent_manifests) =
+            warm_walk(dag, &eligible, cancelled, decided, cache_managers, cache_ctx, level0_ctx, probe_store, published);
         let own;
-        let cache_ctx = match seeded {
-            Some(ctx) => ctx,
-            None => {
-                own = known_absent_context(dag, &eligible, cache_managers, cache_ctx, probe_store);
-                own.as_ref().unwrap_or(cache_ctx)
-            }
+        let ctx = if absent_manifests.is_empty() {
+            level0_ctx
+        } else {
+            own = with_known_absent(level0_ctx, Default::default(), absent_manifests);
+            &own
         };
-        par_gated(&eligible, published, |&id| {
-            (id, check_node_cache(dag.node(id).payload(), cache_managers, cache_ctx, probe_store))
-        })
-        .into_iter()
-        .collect()
+        let rest: Vec<usize> = eligible.into_iter().filter(|id| !out.contains_key(id)).collect();
+        out.extend(par_gated(&rest, published, |&id| {
+            (id, check_node_cache(dag.node(id).payload(), cache_managers, ctx, probe_store))
+        }));
+        out
     }
 
     /// A unit a manifest hit found without its inputs' artifacts.
@@ -1643,16 +1649,22 @@ pub fn execute_dag(
 
     /// Whether the warm walk may look `id` up by manifest alone: it reaches the
     /// generic cache check, is a shared producing unit whose key is fully known
-    /// before the run (no probe values or input patterns), and has no local
-    /// entry. Whether a manifest probe is one key (no discovered inputs, no
-    /// Lua evaluation) is [`cook_cache::manifest_hit`]'s to say, not repeated here. The last rule keeps a
-    /// locally-warm build out of the walk, which only exists to avoid
-    /// downloading upstream artifacts a fresh checkout lacks.
+    /// once its dependencies are done or walked (no input patterns), and has no
+    /// local entry. Whether a manifest probe is one key (no discovered inputs, no
+    /// Lua evaluation) is [`cook_cache::manifest_hit`]'s to say, not repeated here.
+    /// The last rule keeps a locally-warm build out of the walk, which only exists
+    /// to avoid downloading upstream artifacts a fresh checkout lacks.
+    ///
+    /// A sealing unit depends on its sealed probes, so a caller that walks it
+    /// only once every dependency is completed or walked finds each sealed
+    /// value in the probe store; one absent from it (the wiring broke) refuses
+    /// the unit rather than folding an empty value into a key.
     fn walkable(
         dag: &Dag<WorkNode>,
         id: usize,
         cancelled: &[bool],
         cache_managers: &BTreeMap<String, Arc<ThreadSafeCacheManager>>,
+        probe_store: &cook_probe::store::ProbeValueStore,
     ) -> bool {
         let wn = dag.node(id).payload();
         if cancelled[id] || !reaches_generic_cache_check(wn) {
@@ -1661,9 +1673,10 @@ pub fn execute_dag(
         let (Some(meta), Some(cm)) = (wn.cache_meta.as_ref(), cache_managers.get(&wn.recipe_name)) else {
             return false;
         };
+        let probes = probe_store.for_recipe(&wn.recipe_name);
         cook_contracts::cache::record::cacheability(Some(meta)) == cook_contracts::cache::record::Cacheability::Artifacts
             && !meta.sharing.is_local()
-            && meta.seal_keys.is_empty()
+            && meta.seal_keys.iter().all(|k| probes.get(k).is_some())
             && !meta.inputs.iter().any(|i| i.is_pattern())
             && local_step(cm, meta).entry.is_none()
     }
@@ -1729,28 +1742,40 @@ pub fn execute_dag(
     }
 
     /// Decides as cache hits, from shared manifests alone, the units whose key
-    /// a fresh checkout can compute without downloading anything.
+    /// can be computed without downloading anything.
     ///
     /// A dependent's shared key folds the content hashes of its inputs, and a
     /// manifest records its unit's output hashes, so a unit whose manifest hit
     /// lets its dependents compute their keys before any artifact exists
-    /// locally. One manifest wave per DAG level (concurrent within a level);
-    /// then every hit's artifacts download concurrently and are verified
-    /// against the recorded hashes. Early cutoff holds: keys still come from
-    /// output content hashes.
+    /// locally. `first` is a ready batch (already filtered of `decided`); one
+    /// manifest wave per DAG level from it (concurrent within a level), each
+    /// level admitting the dependents whose dependencies are all hits of this
+    /// walk or already completed. Then every hit's artifacts download
+    /// concurrently and are verified against the recorded hashes (with
+    /// `skip_intermediates`, except the skipped hits below). Early cutoff holds:
+    /// keys still come from output content hashes.
     ///
     /// Nothing is trusted until verified. In walk order (topological) a hit is
-    /// accepted only if its restore verified, every dependency was accepted
-    /// and the inputs now on disk hash to what composed its key; accepting
-    /// records its local entry. Anything else is left undecided with its
-    /// walked dependents, and the normal pass decides it as if the walk never
+    /// accepted only if its restore verified, every dependency was accepted or
+    /// completed and the inputs now on disk hash to what composed its key;
+    /// accepting records its local entry. Anything else is left undecided with
+    /// its walked dependents, and the normal pass decides it as if the walk never
     /// ran (files the burst wrote are overwritten; no store is touched).
-    /// `level0` is the seed level's known-absent context. Also returns the
-    /// manifest keys of the seed level's units the store definitely lacks, so
+    ///
+    /// With `skip_intermediates` (COOK-651) a hit all of whose dependents are
+    /// hits of this walk is skipped: not downloaded, decided Hit, no local entry.
+    /// A hit with a skipped dependency is accepted on that dependency's recorded
+    /// output hashes, also without an entry. Any rejection drops every decision
+    /// no local record backs, and those after it that depend on one.
+    /// `level0` is the first level's known-absent context. Also returns the
+    /// manifest keys of the first level's units the store definitely lacks, so
     /// the ordinary decision of those units need not read them again.
+    #[allow(clippy::too_many_arguments)]
     fn warm_walk(
         dag: &Dag<WorkNode>,
+        first: &[usize],
         cancelled: &[bool],
+        decided: &BTreeMap<usize, CacheDecision>,
         cache_managers: &BTreeMap<String, Arc<ThreadSafeCacheManager>>,
         cache_ctx: &CacheContext,
         level0: &CacheContext,
@@ -1761,17 +1786,17 @@ pub fn execute_dag(
         let mut seen = std::collections::BTreeSet::new();
         let mut hit_ids = std::collections::BTreeSet::new();
         let mut hits: Vec<WalkedHit> = Vec::new();
-        let mut level: Vec<usize> = dag
-            .initial_ready()
-            .into_iter()
-            .filter(|&id| walkable(dag, id, cancelled, cache_managers))
+        let mut level: Vec<usize> = first
+            .iter()
+            .copied()
+            .filter(|&id| walkable(dag, id, cancelled, cache_managers, probe_store))
             .collect();
         let mut ctx = level0;
-        let mut seed_absent = None;
+        let mut first_absent = None;
         while !level.is_empty() {
             seen.extend(level.iter().copied());
             let (found, absent) = walk_level(dag, &level, ctx, &predicted, probe_store, published);
-            seed_absent.get_or_insert(absent);
+            first_absent.get_or_insert(absent);
             ctx = cache_ctx;
             let mut next = std::collections::BTreeSet::new();
             for w in &found {
@@ -1782,47 +1807,110 @@ pub fn execute_dag(
             for w in &found {
                 next.extend(dag.node(w.id).dependents().iter().copied().filter(|d| {
                     !seen.contains(d)
-                        && dag.deps(*d).iter().all(|dep| hit_ids.contains(dep))
-                        && walkable(dag, *d, cancelled, cache_managers)
+                        && !decided.contains_key(d)
+                        && dag.deps(*d).iter().all(|dep| hit_ids.contains(dep) || dag.is_completed(*dep))
+                        && walkable(dag, *d, cancelled, cache_managers, probe_store)
                 }));
             }
             hits.extend(found);
             level = next.into_iter().collect();
         }
 
+        // COOK-651: with the opt-in, a hit every dependent of which is also a hit
+        // of this walk is an intermediate nothing reads from disk: its recorded
+        // output hashes stand in for its bytes.
+        let skipped: std::collections::BTreeSet<usize> = hits
+            .iter()
+            .map(|w| w.id)
+            .filter(|&id| {
+                let users = dag.node(id).dependents();
+                cache_ctx.skip_intermediates && !users.is_empty() && users.iter().all(|u| hit_ids.contains(u))
+            })
+            .collect();
+
         let restored = par_gated(&hits, published, |w| {
             let wn = dag.node(w.id).payload();
-            wn.cache_meta.as_ref().is_some_and(|meta| {
-                with_restore_ctx(meta, cache_ctx, |rc, _| cook_cache::restore_manifest_hit(rc, &w.hit, &wn.working_dir))
-            })
+            skipped.contains(&w.id)
+                || wn.cache_meta.as_ref().is_some_and(|meta| {
+                    with_restore_ctx(meta, cache_ctx, |rc, _| cook_cache::restore_manifest_hit(rc, &w.hit, &wn.working_dir))
+                })
         });
 
         let mut accepted = std::collections::BTreeSet::new();
+        // Accepted without a local entry (a skipped unit, or one whose inputs
+        // were not all on disk): backed only by the walk's own predictions.
+        let mut unbacked = std::collections::BTreeSet::new();
+        let mut order = Vec::new();
+        let mut rejected = false;
         let mut decided = BTreeMap::new();
         for (w, restored) in hits.iter().zip(restored) {
             let wn = dag.node(w.id).payload();
             let (Some(meta), Some(cm)) = (wn.cache_meta.as_ref(), cache_managers.get(&wn.recipe_name)) else {
+                rejected = true;
                 continue;
             };
-            if !restored || !dag.deps(w.id).iter().all(|d| accepted.contains(d)) {
+            if !restored || !dag.deps(w.id).iter().all(|d| accepted.contains(d) || dag.is_completed(*d)) {
+                rejected = true;
+                continue;
+            }
+            let shared = w.hit.observation.is_some();
+            if skipped.contains(&w.id) {
+                // Its record came from the store: never a backfill candidate.
+                accepted.insert(w.id);
+                unbacked.insert(w.id);
+                order.push(w.id);
+                decided.insert(w.id, CacheDecision::Hit { shared: true });
+                continue;
+            }
+            if dag.deps(w.id).iter().any(|d| skipped.contains(d)) {
+                // The skipped dependencies' outputs are not on disk: their recorded
+                // hashes win (`predicted`; an accepted dependency's bytes were
+                // verified against the same hash), the rest must hash on disk.
+                let refs: Vec<&str> = w.inputs.resolved.iter().map(String::as_str).collect();
+                let now = cook_cache::hash_input_paths_with(&refs, &wn.working_dir, |p| {
+                    predicted.get(&wn.working_dir.join(p)).copied()
+                });
+                if now.as_ref() != Some(&w.inputs.hashes) {
+                    rejected = true;
+                    continue;
+                }
+                accepted.insert(w.id);
+                unbacked.insert(w.id);
+                order.push(w.id);
+                decided.insert(w.id, CacheDecision::Hit { shared });
                 continue;
             }
             let Some(entry) =
                 restored_step_entry(wn, &w.inputs.resolved, &[], &[], &w.hit.restore_list, w.hit.observation.clone(), w.inputs.seal)
             else {
+                rejected = true;
                 continue;
             };
             // The disk and the prediction must agree on what composed the key.
             let mut on_disk: Vec<u64> = entry.inputs.iter().map(|r| r.hash).collect();
             on_disk.sort();
             if on_disk != w.inputs.hashes {
+                rejected = true;
                 continue;
             }
             cm.update_step(&meta.recipe_name, &meta.cache_key, entry);
             accepted.insert(w.id);
-            decided.insert(w.id, CacheDecision::Hit { shared: w.hit.observation.is_some() });
+            order.push(w.id);
+            decided.insert(w.id, CacheDecision::Hit { shared });
         }
-        (decided, seed_absent.unwrap_or_default())
+        if rejected && !unbacked.is_empty() {
+            // Decisions with no local record do not stand, nor do later ones that
+            // depend on them (their own entries stay); the normal pass restores
+            // or rebuilds those.
+            let mut dropped = unbacked;
+            for id in order {
+                if dag.deps(id).iter().any(|d| dropped.contains(d)) {
+                    dropped.insert(id);
+                }
+            }
+            decided.retain(|id, _| !dropped.contains(id));
+        }
+        (decided, first_absent.unwrap_or_default())
     }
 
     // ----- helper: process a newly-ready node -----
@@ -1884,7 +1972,7 @@ pub fn execute_dag(
                 let newly_ready = dag.complete(id);
                 let mut submitted = 0;
                 let more = decide_ready(
-                    dag, &newly_ready, cancelled, decided, None, cache_managers, cache_ctx, &pool.probe_value_store(), published,
+                    dag, &newly_ready, cancelled, decided, cache_managers, cache_ctx, &pool.probe_value_store(), published,
                 );
                 decided.extend(more);
                 for nid in newly_ready {
@@ -2503,7 +2591,7 @@ pub fn execute_dag(
                         let newly_ready = dag.complete(id);
                         let mut submitted = 0;
                         let more = decide_ready(
-                            dag, &newly_ready, cancelled, decided, None, cache_managers, cache_ctx, &pool.probe_value_store(), published,
+                            dag, &newly_ready, cancelled, decided, cache_managers, cache_ctx, &pool.probe_value_store(), published,
                         );
                         decided.extend(more);
                         for nid in newly_ready {
@@ -2583,27 +2671,9 @@ pub fn execute_dag(
 
     // ----- Seed: initial ready nodes -----
     let initial = dag.initial_ready();
-    // One known-absent query for the seed level, shared by the warm walk's
-    // level-0 lookups and the ordinary decision of whatever the walk leaves.
-    let seed_probe_store = pool.probe_value_store();
-    let seed_decidable = decidable(&dag, &initial, &cancelled);
-    let level0 = (seed_decidable.len() >= 2)
-        .then(|| known_absent_context(&dag, &seed_decidable, &cache_managers, &cache_ctx, &seed_probe_store))
-        .flatten();
-    let level0_ctx = level0.as_ref().unwrap_or(&cache_ctx);
-    let (mut decided, absent_manifests) = warm_walk(
-        &dag, &cancelled, &cache_managers, &cache_ctx, level0_ctx, &seed_probe_store, published,
+    let mut decided = decide_ready(
+        &dag, &initial, &cancelled, &BTreeMap::new(), &cache_managers, &cache_ctx, &pool.probe_value_store(), published,
     );
-    // A seed manifest the walk found absent is not read again by its ordinary decision.
-    let seed_ctx = if absent_manifests.is_empty() {
-        level0_ctx.clone()
-    } else {
-        with_known_absent(level0_ctx, Default::default(), absent_manifests)
-    };
-    let more = decide_ready(
-        &dag, &initial, &cancelled, &decided, Some(&seed_ctx), &cache_managers, &cache_ctx, &seed_probe_store, published,
-    );
-    decided.extend(more);
     for id in initial {
         pending += process_ready(
             &dag,
@@ -3385,7 +3455,7 @@ pub fn execute_dag(
 
             let newly_ready = dag.complete(result.id);
             let more = decide_ready(
-                &dag, &newly_ready, &cancelled, &decided, None, &cache_managers, &cache_ctx, &pool.probe_value_store(), published,
+                &dag, &newly_ready, &cancelled, &decided, &cache_managers, &cache_ctx, &pool.probe_value_store(), published,
             );
             decided.extend(more);
             for id in newly_ready {

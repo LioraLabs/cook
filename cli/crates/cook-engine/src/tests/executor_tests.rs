@@ -139,6 +139,7 @@ fn make_cache_ctx(tmp: &TempDir) -> Arc<CacheContext> {
         project_id: "test".to_string(),
         publish_enabled: true,
         replay_logs: false,
+        skip_intermediates: false,
     })
 }
 
@@ -1742,6 +1743,7 @@ fn publish_ctx(wd: &std::path::Path) -> cook_cache::cache_ctx::CacheContext {
         project_id: "p".to_string(),
         publish_enabled: true,
         replay_logs: false,
+        skip_intermediates: false,
     }
 }
 
@@ -2068,6 +2070,7 @@ fn queries_of_a_run_of_two_hits(publish_second: bool) -> Vec<Vec<cook_cache::Clo
             project_id: "test".to_string(),
             publish_enabled,
             replay_logs: false,
+            skip_intermediates: false,
         })
     };
     for (run, publish) in [false, publish_second].into_iter().enumerate() {
@@ -2128,6 +2131,7 @@ fn counting_rig(tmp: &std::path::Path) -> (Arc<CountingBackend>, Arc<CacheContex
         project_id: "test".to_string(),
         publish_enabled: true,
         replay_logs: false,
+        skip_intermediates: false,
     });
     (backend, ctx)
 }
@@ -2410,6 +2414,7 @@ fn run_publishing(backend: Arc<RecordingBackend>, units: &[(&str, &str, &[&str])
         project_id: "test".to_string(),
         publish_enabled: true,
         replay_logs: false,
+        skip_intermediates: false,
     });
     execute_dag(
         dag,
@@ -2522,6 +2527,16 @@ fn run_dag(
     managers: BTreeMap<String, Arc<ThreadSafeCacheManager>>,
     ctx: &Arc<CacheContext>,
 ) -> (Vec<String>, Vec<String>) {
+    run_dag_probed(dag, managers, ctx, &BTreeMap::new())
+}
+
+/// [`run_dag`] with the probe units its `Probe` nodes resolve against.
+fn run_dag_probed(
+    dag: Dag<WorkNode>,
+    managers: BTreeMap<String, Arc<ThreadSafeCacheManager>>,
+    ctx: &Arc<CacheContext>,
+    probes: &BTreeMap<usize, (cook_contracts::ProbeUnit, PathBuf, bool)>,
+) -> (Vec<String>, Vec<String>) {
     let (tx, rx) = mpsc::channel();
     execute_dag(
         dag,
@@ -2530,7 +2545,7 @@ fn run_dag(
         Some(tx),
         ctx.clone(),
         &[],
-        &BTreeMap::new(),
+        probes,
         Arc::new(BTreeMap::new()),
         &Default::default(),
         &Default::default(),
@@ -2545,6 +2560,13 @@ fn run_dag(
         }
     }
     (ran, hit)
+}
+
+/// The probe a sealed graph starts with, and the key its units seal.
+#[derive(Clone, Copy)]
+struct Seal<'a> {
+    produced: &'a str,
+    sealed: &'a str,
 }
 
 /// A checkout of three sources, `cp`ed by three seed units, and a link unit
@@ -2569,7 +2591,24 @@ impl LinkWorkspace {
 
     /// Builds the graph; returns (recipes that ran, recipes reported as cache hits).
     fn build(&self, ctx: &Arc<CacheContext>) -> (Vec<String>, Vec<String>) {
+        self.build_sealed(ctx, None)
+    }
+
+    /// [`Self::build`], with every unit sealing `seal.sealed` and the seeds depending on a probe
+    /// that produces `seal.produced`. The probe's own run is left out of `ran`.
+    fn build_sealed(&self, ctx: &Arc<CacheContext>, seal: Option<Seal>) -> (Vec<String>, Vec<String>) {
         let mut dag = Dag::new();
+        let mut probes = BTreeMap::new();
+        let probe_deps: Vec<usize> = seal
+            .map(|Seal { produced, .. }| {
+                let id = dag.add_node(probe_work_node(produced, "return 42", self.wd.clone()), &[]).unwrap();
+                probes.insert(id, (probe_unit(produced, "return 42"), self.wd.clone(), false));
+                id
+            })
+            .into_iter()
+            .collect();
+        let seal_keys: std::collections::BTreeSet<LocalProbeKey> =
+            seal.map(|Seal { sealed, .. }| LocalProbeKey::new(sealed)).into_iter().collect();
         let mut seeds = Vec::new();
         for i in 0..3 {
             let mut node = cook_node_disposition(
@@ -2580,7 +2619,8 @@ impl LinkWorkspace {
                 Default::default(),
             );
             node.cache_meta.as_mut().unwrap().inputs = vec![format!("src/{i}.s").into()];
-            seeds.push(dag.add_node(node, &[]).unwrap());
+            node.cache_meta.as_mut().unwrap().seal_keys = seal_keys.clone();
+            seeds.push(dag.add_node(node, &probe_deps).unwrap());
         }
         let mut link = cook_node_disposition(
             shell("cat out/0.o out/1.o out/2.o > out/game.bin"),
@@ -2590,8 +2630,11 @@ impl LinkWorkspace {
             Default::default(),
         );
         link.cache_meta.as_mut().unwrap().inputs = (0..3).map(|i| format!("out/{i}.o").into()).collect();
+        link.cache_meta.as_mut().unwrap().seal_keys = seal_keys;
         dag.add_node(link, &seeds).unwrap();
-        run_dag(dag, self.managers.clone(), ctx)
+        let (mut ran, hit) = run_dag_probed(dag, self.managers.clone(), ctx, &probes);
+        ran.retain(|r| !r.starts_with("probe:"));
+        (ran, hit)
     }
 
     fn game(&self) -> String {
@@ -2643,6 +2686,49 @@ fn a_warm_walk_reads_every_manifest_before_any_artifact() {
     assert_eq!(order.matches('M').count(), 4, "one manifest read per unit: {order}");
     assert!(order[4..].chars().all(|c| c == 'A') && order.len() > 4, "then the artifacts: {order}");
     assert_eq!(backend.queries.lock().unwrap().len(), 1, "the seed level's presence query, and no backfill: store-served hits");
+}
+
+#[test]
+fn a_warm_walk_runs_past_the_probe_a_sealed_graph_starts_with() {
+    // probe -> three sealed seeds -> a sealed link: the seeds are ready only after the probe
+    // completes, so the walk starts from that completion, not from the DAG's seed.
+    let tmp = TempDir::new().unwrap();
+    let (backend, ctx) = counting_rig(tmp.path());
+    let a = LinkWorkspace::new(tmp.path(), "a");
+    let seal = Some(Seal { produced: "test:seal", sealed: "test:seal" });
+    let (ran, _) = a.build_sealed(&ctx, seal);
+    assert_eq!(ran.len(), 4);
+    backend.read_order.lock().unwrap().clear();
+
+    let b = LinkWorkspace::new(tmp.path(), "b");
+    let (ran, hit) = b.build_sealed(&ctx, seal);
+
+    assert!(ran.is_empty(), "nothing rebuilt: {ran:?}");
+    assert_eq!(hit.len(), 4, "every unit is a cache hit: {hit:?}");
+    assert_eq!(b.game(), a.game());
+    let order = backend.read_order.lock().unwrap().clone();
+    assert_eq!(&order[..4], "MMMM", "the seeds' and the link's manifests come first: {order}");
+    assert_eq!(order.matches('M').count(), 4, "one manifest read per unit: {order}");
+}
+
+#[test]
+fn a_sealed_unit_whose_probe_has_not_produced_its_key_is_never_walked() {
+    // The units seal a key no probe produces, so its value is not in the store: the walk must
+    // refuse them, so manifests are not all read before the first artifact.
+    let tmp = TempDir::new().unwrap();
+    let (backend, ctx) = counting_rig(tmp.path());
+    let a = LinkWorkspace::new(tmp.path(), "a");
+    let seal = Some(Seal { produced: "test:other", sealed: "test:ghost" });
+    a.build_sealed(&ctx, seal);
+    backend.read_order.lock().unwrap().clear();
+
+    let b = LinkWorkspace::new(tmp.path(), "b");
+    let (ran, hit) = b.build_sealed(&ctx, seal);
+
+    assert!(ran.is_empty(), "the ordinary path still hits: {ran:?}");
+    assert_eq!(hit.len(), 4);
+    let order = backend.read_order.lock().unwrap().clone();
+    assert_ne!(&order[..4], "MMMM", "no walk: {order}");
 }
 
 #[test]
@@ -2737,4 +2823,131 @@ fn a_lone_cold_walkable_seed_reads_its_manifest_once() {
     assert_eq!(backend.read_order.lock().unwrap().matches('M').count(), 1, "one manifest read in all");
     // A known-absent manifest must not suppress the artifact read a key-only fetch makes.
     assert!(backend.read_order.lock().unwrap().contains('A'), "the caller-list artifact read still happens");
+}
+
+/// `ctx` with the opt-in on.
+fn skipping(ctx: &Arc<CacheContext>) -> Arc<CacheContext> {
+    Arc::new(CacheContext { skip_intermediates: true, ..(**ctx).clone() })
+}
+
+fn has_local_entry(w: &LinkWorkspace, recipe: &str) -> bool {
+    w.managers[recipe].lookup_step(recipe, &format!("k_{recipe}"), "").entry.is_some()
+}
+
+#[test]
+fn skipping_intermediates_downloads_only_the_final_units_outputs() {
+    let (tmp, backend, ctx, a) = published_link_graph();
+    backend.read_order.lock().unwrap().clear();
+
+    let b = LinkWorkspace::new(tmp.path(), "b");
+    let (ran, hit) = b.build(&skipping(&ctx));
+
+    assert!(ran.is_empty(), "nothing rebuilt: {ran:?}");
+    assert_eq!(hit.len(), 4, "every unit is a cache hit: {hit:?}");
+    assert_eq!(b.game(), a.game());
+    for i in 0..3 {
+        assert!(!b.wd.join(format!("out/{i}.o")).exists(), "seed {i} was not downloaded");
+    }
+    assert_eq!(*backend.read_order.lock().unwrap(), "MMMMA", "four manifests, then the link's one artifact");
+    for recipe in ["s0", "s1", "s2", "link"] {
+        assert!(!has_local_entry(&b, recipe), "{recipe} has no local record: its inputs are not on disk");
+    }
+}
+
+#[test]
+fn a_run_after_a_skipping_one_fetches_what_it_left_out() {
+    let (tmp, _backend, ctx, a) = published_link_graph();
+    let b = LinkWorkspace::new(tmp.path(), "b");
+    b.build(&skipping(&ctx));
+
+    let (ran, hit) = b.build(&ctx);
+
+    assert!(ran.is_empty(), "nothing rebuilt: {ran:?}");
+    assert_eq!(hit.len(), 4);
+    assert_eq!(b.game(), a.game());
+    for i in 0..3 {
+        assert_eq!(
+            std::fs::read(b.wd.join(format!("out/{i}.o"))).unwrap(),
+            std::fs::read(a.wd.join(format!("out/{i}.o"))).unwrap(),
+            "seed {i} re-fetched"
+        );
+    }
+    assert!(has_local_entry(&b, "link"));
+}
+
+#[test]
+fn a_skipping_run_whose_final_artifact_is_bad_restores_what_it_needs_and_rebuilds() {
+    let (tmp, _backend, ctx, a) = published_link_graph();
+    // The link's manifest stays; its artifact (blob and sidecar) leaves the store.
+    for shard in std::fs::read_dir(tmp.path().join("cloud")).unwrap().flatten().filter(|e| e.path().is_dir()) {
+        for f in std::fs::read_dir(shard.path()).unwrap().flatten() {
+            let path = f.path();
+            if path.to_string_lossy().ends_with("meta.json")
+                && std::fs::read_to_string(&path).unwrap().contains("out/game.bin")
+            {
+                std::fs::remove_file(path.with_extension("").with_extension("")).ok();
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+
+    let b = LinkWorkspace::new(tmp.path(), "b");
+    let (ran, hit) = b.build(&skipping(&ctx));
+
+    assert_eq!(ran, vec!["link".to_string()], "only the link rebuilds, from seeds restored by the ordinary pass");
+    assert_eq!(hit.len(), 3);
+    assert_eq!(b.game(), a.game());
+    for i in 0..3 {
+        assert!(b.wd.join(format!("out/{i}.o")).exists(), "seed {i} restored");
+        assert!(has_local_entry(&b, &format!("s{i}")));
+    }
+}
+
+#[test]
+fn a_candidate_past_the_first_level_with_one_walked_and_one_completed_dependency_is_walked() {
+    // b0 and p are locally warm (they complete without the walk); a (after p) is a walk hit, and
+    // c (after a and b0) has one dependency walked this batch and one completed in an earlier one.
+    let tmp = TempDir::new().unwrap();
+    let (backend, ctx) = counting_rig(tmp.path());
+    let unit = |name: &str, cmd: &str, inputs: &[&str], out: &str, wd: &PathBuf| {
+        let mut node = cook_node_disposition(shell(cmd), name, wd.clone(), vec![out], Default::default());
+        node.cache_meta.as_mut().unwrap().inputs = inputs.iter().map(|i| (*i).into()).collect();
+        node
+    };
+    let managers = |name: &str| {
+        let mut m = BTreeMap::new();
+        for r in ["b0", "p", "a", "c"] {
+            m.extend(empty_cache_managers(r, &tmp.path().join(format!("idx-{name}"))));
+        }
+        m
+    };
+    let build = |name: &str, whole: bool| {
+        let wd = tmp.path().join(name);
+        std::fs::create_dir_all(wd.join("src")).unwrap();
+        std::fs::write(wd.join("src/b.s"), "b\n").unwrap();
+        std::fs::write(wd.join("src/p.s"), "p\n").unwrap();
+        let mut dag = Dag::new();
+        let b0 = dag.add_node(unit("b0", "cp src/b.s out/b.o", &["src/b.s"], "out/b.o", &wd), &[]).unwrap();
+        let p = dag.add_node(unit("p", "cp src/p.s out/p.o", &["src/p.s"], "out/p.o", &wd), &[]).unwrap();
+        if whole {
+            let a = dag.add_node(unit("a", "cp out/p.o out/a.o", &["out/p.o"], "out/a.o", &wd), &[p]).unwrap();
+            dag.add_node(unit("c", "cat out/a.o out/b.o > out/c.o", &["out/a.o", "out/b.o"], "out/c.o", &wd), &[a, b0]).unwrap();
+        }
+        (wd, dag)
+    };
+    let (wa, da) = build("a", true);
+    run_dag(da, managers("a"), &ctx);
+    // b: warm only b0 and p locally, by running a dag of just those two.
+    let mb = managers("b");
+    let (wb, warm) = build("b", false);
+    run_dag(warm, mb.clone(), &ctx);
+    let (_, full) = build("b", true);
+    backend.read_order.lock().unwrap().clear();
+
+    let (ran, _) = run_dag(full, mb, &ctx);
+
+    assert!(ran.is_empty(), "nothing rebuilt: {ran:?}");
+    let order = backend.read_order.lock().unwrap().clone();
+    assert_eq!(&order[..2], "MM", "a's and c's manifests are read before any artifact: {order}");
+    assert_eq!(std::fs::read(wb.join("out/c.o")).unwrap(), std::fs::read(wa.join("out/c.o")).unwrap());
 }

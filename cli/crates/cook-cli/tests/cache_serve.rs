@@ -1090,3 +1090,28 @@ fn a_fresh_checkout_reads_every_manifest_before_any_artifact_and_a_second_build_
     let second = phase(&b);
     assert!(at(&second, "GET /v1/manifests/").is_empty() && at(&second, "GET /v1/artifacts/").is_empty(), "served locally:\n{second}");
 }
+
+// ── --skip-intermediates (COOK-651) ──────────────────────────────────────────
+
+/// Two step groups: `mid` feeds `final`, which nothing else consumes.
+const CHAIN: &str = r#"recipe build
+    cook.step_group(function() cook.add_unit({ name = "mid", inputs = { "src/in.txt" }, outputs = { "out/mid.txt" }, command = "mkdir -p out && cp src/in.txt out/mid.txt" }) end)
+    cook.step_group(function() cook.add_unit({ name = "final", inputs = { "out/mid.txt" }, outputs = { "out/final.txt" }, command = "cp out/mid.txt out/final.txt" }) end)
+"#;
+
+#[test]
+fn skip_intermediates_leaves_only_the_final_output_and_a_later_plain_run_restores_the_rest() {
+    let tmp = TempDir::new().unwrap();
+    let (_served, addr, _log) = start(&tmp);
+    let a = checkout(&tmp, "a", &addr, CHAIN, true);
+    run_in(&tmp, &a, &["build"]);
+
+    let b = checkout(&tmp, "b", &addr, CHAIN, true);
+    run_in(&tmp, &b, &["--skip-intermediates", "build"]);
+    assert!(!b.join("out/mid.txt").exists(), "the intermediate was not downloaded");
+    assert_eq!(std::fs::read(b.join("out/final.txt")).unwrap(), std::fs::read(a.join("out/final.txt")).unwrap());
+
+    run_in(&tmp, &b, &["build"]);
+    assert_eq!(std::fs::read(b.join("out/mid.txt")).unwrap(), std::fs::read(a.join("out/mid.txt")).unwrap());
+    assert_eq!(std::fs::read(b.join("out/final.txt")).unwrap(), std::fs::read(a.join("out/final.txt")).unwrap());
+}

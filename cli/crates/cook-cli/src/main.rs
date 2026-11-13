@@ -332,6 +332,10 @@ fn partition_argv(
                 globals.no_publish = true;
                 continue;
             }
+            "--skip-intermediates" => {
+                globals.skip_intermediates = true;
+                continue;
+            }
             "--affected" => {
                 globals.affected = true;
                 continue;

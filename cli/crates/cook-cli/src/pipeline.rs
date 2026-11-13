@@ -745,6 +745,7 @@ fn run_with_progress(
         no_prune,
         no_publish,
         globals.replay_logs,
+        globals.skip_intermediates,
         globals.failed_puts.clone(),
         move |event| {
             let _ = engine_tx.send(event);
@@ -896,6 +897,7 @@ fn build_registered_workspace_with(
         (no_prune_enabled(globals), "--no-prune"),
         (no_auto_gc_enabled(globals), "--no-auto-gc"),
         (no_publish_enabled(globals), "--no-publish"),
+        (globals.skip_intermediates, "--skip-intermediates"),
     ] {
         if enabled {
             arguments.push(flag.to_string());
@@ -1600,6 +1602,7 @@ pub fn cmd_test(
             no_prune_enabled(globals),
             no_publish_enabled(globals),
             globals.replay_logs,
+            globals.skip_intermediates,
             globals.failed_puts.clone(),
             on_event,
         );
