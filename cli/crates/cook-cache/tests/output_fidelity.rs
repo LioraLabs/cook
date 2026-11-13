@@ -100,7 +100,7 @@ fn golden_round_trip_restores_file_mode_symlink_and_empty_dir() {
         None,
         0o755,
     );
-    let link_hash = seed(
+    seed(
         backend.as_ref(),
         &cloud_k,
         recipe_namespace,
@@ -112,7 +112,7 @@ fn golden_round_trip_restores_file_mode_symlink_and_empty_dir() {
         Some("tool"),
         ArtifactMeta::default_mode(),
     );
-    let dir_hash = seed(
+    seed(
         backend.as_ref(),
         &cloud_k,
         recipe_namespace,
@@ -124,6 +124,10 @@ fn golden_round_trip_restores_file_mode_symlink_and_empty_dir() {
         None,
         0o755,
     );
+
+    // What an honest record holds: a link output hashes as the bytes it
+    // reaches, a directory as the hash-0 convention.
+    let (link_hash, dir_hash) = (file_hash, 0);
 
     // Outputs are absent in the fresh working dir, so the restore path fires
     // for every index (missing-output branch needs no mtime/drift bookkeeping).

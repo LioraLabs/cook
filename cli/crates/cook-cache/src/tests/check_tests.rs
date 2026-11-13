@@ -1677,6 +1677,30 @@ mod manifest_hit_tests {
         }
     }
 
+    /// A swapped link is checked even when another output already failed its
+    /// in-stream pin: the rebuild would otherwise write `b.o` through it into `a.o`.
+    #[test]
+    fn a_swapped_link_is_removed_when_another_output_also_mismatches() {
+        let declared = ["a.o", "b.o", "c.o"];
+        let b = counting();
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+        let key = crate::cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).unwrap().cloud_key;
+        let file = |body: &[u8]| fake_meta(None, 0o644, None, body);
+        b.inner.insert(artifact_key(&key, 0, "a.o"), b"AAA".to_vec(), file(b"AAA"));
+        b.inner.insert(artifact_key(&key, 1, "b.o"), Vec::new(), fake_meta(Some("symlink".into()), 0o755, Some("a.o".into()), b""));
+        b.inner.insert(artifact_key(&key, 2, "c.o"), b"rewritten".to_vec(), file(b"rewritten"));
+        b.inner.insert_manifest(key, manifest(&declared, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"BB")), ("c.o", xxh(b"CC"))]));
+        let not_a_link = |wd: &std::path::Path| !std::fs::symlink_metadata(wd.join("b.o")).is_ok_and(|m| m.file_type().is_symlink());
+
+        let wd = tempfile::tempdir().unwrap();
+        assert!(crate::fetch_by_key(&ctx, 1, 2, 3, &[9], &declared, wd.path(), None, false).is_none());
+        assert!(not_a_link(wd.path()), "fetch_by_key left b.o as a link");
+        let h = hit(&b, &declared).ok().unwrap();
+        let wd = tempfile::tempdir().unwrap();
+        assert!(!restore_manifest_hit(&ctx, &h, wd.path()));
+        assert!(not_a_link(wd.path()), "restore_manifest_hit left b.o as a link");
+    }
+
     #[test]
     fn hash_input_paths_with_prefers_the_prediction_then_the_disk() {
         let wd = tempfile::tempdir().unwrap();

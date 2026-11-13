@@ -812,8 +812,12 @@ fn try_restore(
             Some(entry.outputs[idx].hash),
         )
     });
-    let links_ok = restored_links_reach_files(working_dir, needs_restore.iter().map(|&i| current_outputs[i]));
-    restored && links_ok
+    let paths: Vec<&str> = needs_restore.iter().map(|&i| current_outputs[i]).collect();
+    let hashes: Vec<Option<u64>> = needs_restore.iter().map(|&i| Some(entry.outputs[i].hash)).collect();
+    // Both checks always run: each removes what it rejects, even after a miss.
+    let links_ok = restored_links_reach_files(working_dir, paths.iter().copied());
+    let recorded_ok = matches_recorded(&cloud_k, &paths, &hashes, working_dir);
+    restored && links_ok && recorded_ok
 }
 
 /// Every link among the just-restored `paths` must reach a regular file; one
@@ -1346,8 +1350,10 @@ fn restore_all(
         let artifact_k = crate::cas_backend::artifact_key(cloud_k, idx as u32, path);
         restore_one(ctx.backend, &artifact_k, path, working_dir, ctx.declared_outputs, hashes[idx])
     });
+    // Both checks always run: each removes what it rejects, even after a miss.
     let links_ok = restored_links_reach_files(working_dir, paths.iter().map(String::as_str));
-    restored && links_ok && matches_recorded(cloud_k, paths, hashes, working_dir)
+    let recorded_ok = matches_recorded(cloud_k, paths, hashes, working_dir);
+    restored && links_ok && recorded_ok
 }
 
 /// What [`restore_one`]'s in-stream pin cannot judge: a path restored as a
@@ -1357,17 +1363,25 @@ fn restore_all(
 /// a link to another output or into an empty directory. Regular files were
 /// pinned already and are not read again. A link or directory that fails is
 /// removed, as [`restored_links_reach_files`] does, so the rebuild that
-/// follows never writes through it. The warning names the key only.
+/// follows never writes through it. The warning names the key only. Every
+/// restore runs it, whatever else failed: [`try_restore`] against the local
+/// entry's hashes, [`restore_all`] against the manifest's.
 fn matches_recorded(
     cloud_k: &crate::cas_backend::CloudKey,
-    paths: &[String],
+    paths: &[impl AsRef<str>],
     hashes: &[Option<u64>],
     working_dir: &Path,
 ) -> bool {
     let mut ok = true;
     for (p, h) in paths.iter().zip(hashes) {
         let Some(h) = *h else { continue };
-        let abs = working_dir.join(cook_contracts::pathlaw::normalize(Path::new(p)));
+        let rel = cook_contracts::pathlaw::normalize(Path::new(p.as_ref()));
+        // A path `restore_one` refuses was never restored and is not ours to remove.
+        if !restorable(p.as_ref()) || !no_link_on_the_way(working_dir, rel.parent().unwrap_or(Path::new(""))) {
+            ok = false;
+            continue;
+        }
+        let abs = working_dir.join(rel);
         let good = match std::fs::symlink_metadata(&abs) {
             Ok(m) if m.file_type().is_file() => true,
             Ok(m) if m.is_dir() => {

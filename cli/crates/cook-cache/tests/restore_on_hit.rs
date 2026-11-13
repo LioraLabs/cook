@@ -355,3 +355,95 @@ fn restore_with_no_ctx_returns_output_changed() {
         RebuildResult::Rebuild(RebuildReason::OutputChanged)
     ));
 }
+
+#[test]
+fn a_local_restore_refuses_a_link_where_the_entry_records_other_bytes() {
+    // The local store serves b.o as a link to a.o, which does reach a file, but
+    // not b.o's recorded bytes: a hit would let the rebuild-free run keep a.o's
+    // bytes under b.o, and a later rebuild write b.o through the link into a.o.
+    let workspace = tempfile::tempdir().expect("workspace");
+    let store_dir = tempfile::tempdir().expect("store");
+    let backend = LocalBackend::new(store_dir.path().to_path_buf());
+    let wd = workspace.path();
+    write(&wd.join("in.c"), b"int main(){}");
+    let in_hash = xxhash_rust::xxh3::xxh3_64(b"int main(){}");
+    let rec = |path: &str, hash: u64| FileRecord { identity: None, path: path.into(), mtime: 1, hash };
+    let ns = "proj/Cookfile::build";
+    let cloud_k = cloud_key(&CloudKeyInputs {
+        schema_version: CACHE_VERSION,
+        recipe_namespace: ns,
+        command_hash: 0xbeef,
+        env_contribution: 0,
+        seal_contribution: 0,
+        declared_outputs: &["**"],
+        sorted_input_content_hashes: &[in_hash],
+    });
+    let put = |idx: u32, path: &str, bytes: &[u8], kind: Option<&str>, target: Option<&str>| {
+        let mut meta = ArtifactMeta {
+            recipe_namespace: ns.into(),
+            command_hash: 0xbeef,
+            env_contribution: 0,
+            seal_contribution: 0,
+            schema_version: CACHE_VERSION,
+            size_bytes: bytes.len() as u64,
+            tags: BTreeSet::new(),
+            consulted_env_keys: BTreeSet::new(),
+            output_index: idx,
+            output_path: path.into(),
+            content_hash: ArtifactMeta::zero_content_hash(),
+            kind: kind.map(String::from),
+            mode: ArtifactMeta::default_mode(),
+            target: target.map(String::from),
+        };
+        put_bytes(&backend, &artifact_key(&cloud_k, idx, path), bytes, &mut meta).expect("seed");
+    };
+    put(0, "a.o", b"AAA", None, None);
+    put(1, "b.o", b"", Some("symlink"), Some("a.o"));
+    let entry = StepEntry {
+        inputs: vec![FileRecord { identity: None, path: "in.c".into(), mtime: cook_cache::stat_mtime(&wd.join("in.c")).unwrap(), hash: in_hash }],
+        outputs: vec![rec("a.o", xxhash_rust::xxh3::xxh3_64(b"AAA")), rec("b.o", xxhash_rust::xxh3::xxh3_64(b"BB"))],
+        command_hash: 0xbeef,
+        env_contribution: 0,
+        seal_contribution: 0,
+        module_inputs: Vec::new(),
+        observed: None,
+    };
+    let ctx = RestoreCtx { backend: &backend, recipe_namespace: ns, declared_outputs: &["**"], spread: None };
+    let (result, _) = needs_rebuild_cook(Some(&entry), &["in.c"], &["a.o", "b.o"], 0xbeef, 0, 0, wd, Some(&ctx), None, false);
+    assert!(matches!(result, RebuildResult::Rebuild(RebuildReason::OutputMissing)), "got {result:?}");
+    assert!(std::fs::symlink_metadata(wd.join("b.o")).is_err(), "the swapped link is left at b.o");
+}
+
+#[test]
+#[cfg(unix)]
+fn a_local_restore_removes_nothing_it_would_not_restore() {
+    // `x` outside the workspace, named absolutely or through a linked parent,
+    // drifted: its restore is refused, so the after-restore check must not
+    // then judge it, and remove it.
+    for through_link in [false, true] {
+        let outer = tempfile::tempdir().expect("outer");
+        let store_dir = tempfile::tempdir().expect("store");
+        let backend = LocalBackend::new(store_dir.path().to_path_buf());
+        let wd = &outer.path().join("ws");
+        std::fs::create_dir(wd).unwrap();
+        write(&wd.join("in.c"), b"int main(){}");
+        write(&outer.path().join("real"), b"drifted");
+        std::os::unix::fs::symlink("real", outer.path().join("x")).unwrap();
+        std::os::unix::fs::symlink("..", wd.join("l")).unwrap();
+        let out = if through_link { "l/x".to_string() } else { outer.path().join("x").display().to_string() };
+        let in_hash = xxhash_rust::xxh3::xxh3_64(b"int main(){}");
+        let entry = StepEntry {
+            inputs: vec![FileRecord { identity: None, path: "in.c".into(), mtime: cook_cache::stat_mtime(&wd.join("in.c")).unwrap(), hash: in_hash }],
+            outputs: vec![FileRecord { identity: None, path: out.as_str().into(), mtime: 1, hash: xxhash_rust::xxh3::xxh3_64(b"recorded") }],
+            command_hash: 0xbeef,
+            env_contribution: 0,
+            seal_contribution: 0,
+            module_inputs: Vec::new(),
+            observed: None,
+        };
+        let ctx = RestoreCtx { backend: &backend, recipe_namespace: "ns", declared_outputs: &[out.as_str()], spread: None };
+        let (result, _) = needs_rebuild_cook(Some(&entry), &["in.c"], &[out.as_str()], 0xbeef, 0, 0, wd, Some(&ctx), None, false);
+        assert!(matches!(result, RebuildResult::Rebuild(RebuildReason::OutputChanged)), "{out}: got {result:?}");
+        assert!(std::fs::symlink_metadata(outer.path().join("x")).is_ok(), "{out}: a link outside the workspace was removed");
+    }
+}
