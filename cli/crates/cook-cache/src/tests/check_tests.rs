@@ -1701,6 +1701,54 @@ mod manifest_hit_tests {
         assert!(not_a_link(wd.path()), "restore_manifest_hit left b.o as a link");
     }
 
+    /// `b.o -> c.o -> a.o`, where b.o records a.o's bytes and c.o does not:
+    /// removing c.o leaves b.o dangling, and a rebuild would write through it.
+    #[test]
+    fn a_link_left_dangling_by_a_removed_link_is_removed_too() {
+        let declared = ["a.o", "b.o", "c.o"];
+        let b = counting();
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+        let key = crate::cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).unwrap().cloud_key;
+        let link = |to: &str| fake_meta(Some("symlink".into()), 0o755, Some(to.into()), b"");
+        b.inner.insert(artifact_key(&key, 0, "a.o"), b"AAA".to_vec(), fake_meta(None, 0o644, None, b"AAA"));
+        b.inner.insert(artifact_key(&key, 1, "b.o"), Vec::new(), link("c.o"));
+        b.inner.insert(artifact_key(&key, 2, "c.o"), Vec::new(), link("a.o"));
+        b.inner.insert_manifest(key, manifest(&declared, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"AAA")), ("c.o", xxh(b"CC"))]));
+        let no_link = |wd: &std::path::Path| {
+            ["b.o", "c.o"].iter().all(|p| !std::fs::symlink_metadata(wd.join(p)).is_ok_and(|m| m.file_type().is_symlink()))
+        };
+
+        let wd = tempfile::tempdir().unwrap();
+        assert!(crate::fetch_by_key(&ctx, 1, 2, 3, &[9], &declared, wd.path(), None, false).is_none());
+        assert!(no_link(wd.path()), "fetch_by_key left a link");
+        let h = hit(&b, &declared).ok().unwrap();
+        let wd = tempfile::tempdir().unwrap();
+        assert!(!restore_manifest_hit(&ctx, &h, wd.path()));
+        assert!(no_link(wd.path()), "restore_manifest_hit left a link");
+    }
+
+    /// With no recorded hash only the link check runs, and its own removals
+    /// must not strand a link it already passed: `y -> x/f` reaches `d/f`
+    /// through `x -> d` until `x` (a link to a directory) is removed.
+    #[test]
+    fn a_link_through_a_removed_link_is_removed_too() {
+        let declared = ["y", "x", "d", "d/f"];
+        let b = counting();
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+        let key = crate::cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).unwrap().cloud_key;
+        let link = |to: &str| fake_meta(Some("symlink".into()), 0o755, Some(to.into()), b"");
+        b.inner.insert(artifact_key(&key, 0, "y"), Vec::new(), link("x/f"));
+        b.inner.insert(artifact_key(&key, 1, "x"), Vec::new(), link("d"));
+        b.inner.insert(artifact_key(&key, 2, "d"), Vec::new(), fake_meta(Some("dir".into()), 0o755, None, b""));
+        b.inner.insert(artifact_key(&key, 3, "d/f"), b"F".to_vec(), fake_meta(None, 0o644, None, b"F"));
+
+        let wd = tempfile::tempdir().unwrap();
+        assert!(crate::fetch_by_key(&ctx, 1, 2, 3, &[9], &declared, wd.path(), None, false).is_none());
+        for p in ["x", "y"] {
+            assert!(std::fs::symlink_metadata(wd.path().join(p)).is_err(), "{p} left at the output path");
+        }
+    }
+
     #[test]
     fn hash_input_paths_with_prefers_the_prediction_then_the_disk() {
         let wd = tempfile::tempdir().unwrap();

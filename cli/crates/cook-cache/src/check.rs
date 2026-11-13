@@ -814,9 +814,10 @@ fn try_restore(
     });
     let paths: Vec<&str> = needs_restore.iter().map(|&i| current_outputs[i]).collect();
     let hashes: Vec<Option<u64>> = needs_restore.iter().map(|&i| Some(entry.outputs[i].hash)).collect();
-    // Both checks always run: each removes what it rejects, even after a miss.
-    let links_ok = restored_links_reach_files(working_dir, paths.iter().copied());
+    // Both checks always run, in this order: each removes what it rejects, even
+    // after a miss, and the link check then catches what those removals strand.
     let recorded_ok = matches_recorded(&cloud_k, &paths, &hashes, working_dir);
+    let links_ok = restored_links_reach_files(working_dir, &paths);
     restored && links_ok && recorded_ok
 }
 
@@ -826,19 +827,30 @@ fn try_restore(
 /// and links to directories (`out/a/x -> ../b` beside `out/b/y -> ../a`) are
 /// how a store makes every walk that follows links over the output loop.
 /// Judged after the whole restore, as the kernel follows them then: a link's
-/// target can itself be restored, as a link or a directory, after it.
-fn restored_links_reach_files<'a>(working_dir: &Path, paths: impl Iterator<Item = &'a str>) -> bool {
+/// target can itself be restored, as a link or a directory, after it. Runs
+/// last, after [`matches_recorded`], and rescans until a pass removes nothing:
+/// removing a link only makes lookups through it fail, never redirects one, so
+/// at the fixed point every link left reaches a file, and the same bytes it
+/// reached when it was judged against its recorded hash (`y -> x/f` with
+/// `x -> d` passes until `x`, a link to a directory, is removed).
+fn restored_links_reach_files(working_dir: &Path, paths: &[impl AsRef<str>]) -> bool {
     let mut ok = true;
-    for rel in paths.filter(|rel| restorable(rel)) {
-        let abs = working_dir.join(cook_contracts::pathlaw::normalize(Path::new(rel)));
-        let is_link = std::fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink());
-        if is_link && !std::fs::metadata(&abs).is_ok_and(|m| m.is_file()) {
-            tracing::warn!("cache restore: symlink {rel:?} does not reach a file; treating as miss");
-            let _ = std::fs::remove_file(&abs);
-            ok = false;
+    loop {
+        let mut removed = false;
+        for rel in paths.iter().map(AsRef::as_ref).filter(|rel| restorable(rel)) {
+            let abs = working_dir.join(cook_contracts::pathlaw::normalize(Path::new(rel)));
+            let is_link = std::fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink());
+            if is_link && !std::fs::metadata(&abs).is_ok_and(|m| m.is_file()) {
+                tracing::warn!("cache restore: symlink {rel:?} does not reach a file; treating as miss");
+                // Rescan only after a removal that happened: a failed one cannot loop.
+                removed |= std::fs::remove_file(&abs).is_ok();
+                ok = false;
+            }
+        }
+        if !removed {
+            return ok;
         }
     }
-    ok
 }
 
 /// COOK-278: the result of a successful [`fetch_by_key`] restore. The caller
@@ -1350,9 +1362,9 @@ fn restore_all(
         let artifact_k = crate::cas_backend::artifact_key(cloud_k, idx as u32, path);
         restore_one(ctx.backend, &artifact_k, path, working_dir, ctx.declared_outputs, hashes[idx])
     });
-    // Both checks always run: each removes what it rejects, even after a miss.
-    let links_ok = restored_links_reach_files(working_dir, paths.iter().map(String::as_str));
+    // Both checks always run, in this order (see `try_restore`).
     let recorded_ok = matches_recorded(cloud_k, paths, hashes, working_dir);
+    let links_ok = restored_links_reach_files(working_dir, paths);
     restored && links_ok && recorded_ok
 }
 
