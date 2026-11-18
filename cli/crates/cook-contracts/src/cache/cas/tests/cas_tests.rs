@@ -297,6 +297,7 @@ fn determinant_manifest_serializes_deterministically() {
         env_contribution: 0x5678,
         seal_contribution: 0x9abc,
         inputs,
+        output_hashes: Default::default(),
         output_paths: vec!["build/a.o".into()],
         empty_dir_outputs: Vec::new(),
         consulted_env: env,
@@ -309,6 +310,37 @@ fn determinant_manifest_serializes_deterministically() {
     let back: DeterminantManifest = serde_json::from_slice(&a).unwrap();
     assert_eq!(back.inputs["src/b.c"], 0xFFFF_FFFF_FFFF_FFFF_u64);
     assert_eq!(back, m);
+}
+
+/// CS-0279: output hashes serialise as 16-char hex and round-trip; a manifest
+/// without the field reads as having none.
+#[test]
+fn output_hashes_serialise_as_padded_hex_and_default_to_empty() {
+    let mut m = DeterminantManifest {
+        schema_version: 13,
+        recipe_namespace: "ns".into(),
+        key: "ab".repeat(32),
+        command_hash: 1,
+        env_contribution: 2,
+        seal_contribution: 3,
+        inputs: BTreeMap::new(),
+        output_hashes: BTreeMap::new(),
+        output_paths: vec!["build/a.o".into()],
+        empty_dir_outputs: Vec::new(),
+        consulted_env: BTreeMap::new(),
+        sealed_probes: BTreeMap::new(),
+        observation: None,
+    };
+    m.output_hashes.insert("build/a.o".into(), 0xAB);
+    let v: serde_json::Value = serde_json::to_value(&m).unwrap();
+    assert_eq!(v["output_hashes"]["build/a.o"], "00000000000000ab");
+    let back: DeterminantManifest = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!(back, m);
+
+    let mut bare = v;
+    bare.as_object_mut().unwrap().remove("output_hashes");
+    let back: DeterminantManifest = serde_json::from_value(bare).unwrap();
+    assert!(back.output_hashes.is_empty());
 }
 
 // ---------------------------------------------------------------------------

@@ -61,6 +61,10 @@ pub struct CloudSection {
     /// entries recorded locally are never promoted by a later publishing run.
     #[serde(default = "default_true")]
     pub publish: bool,
+    /// When `false`, a run skips its `GET /v1/health` probe: for a caller
+    /// that has just checked the store itself. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub health_check: bool,
 }
 
 impl Default for CloudSection {
@@ -75,6 +79,7 @@ impl Default for CloudSection {
             backoff_max_ms: None,
             max_artifact_mib: None,
             publish: true,
+            health_check: true,
         }
     }
 }

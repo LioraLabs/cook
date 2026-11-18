@@ -273,6 +273,37 @@ pub struct RestoreCtx<'a> {
     /// cover is read as absent, and a symlink restores only pointing at a path
     /// they cover ([`crate::declared_output_covers`]).
     pub declared_outputs: &'a [&'a str],
+    /// Runs the first pass of a restore's per-output fetches; `None` fetches
+    /// them one after another.
+    pub spread: Option<&'a dyn Spread>,
+}
+
+/// Runs a restore's independent per-output jobs, possibly at once. The
+/// caller owns the request bound: each helper thread an implementation starts
+/// holds a permit of it, while the calling thread's own jobs count against
+/// whatever permit the caller already holds (possibly none).
+pub trait Spread: Sync {
+    /// Calls `job(i)` once for every `i` in `0..n`; returns once all have.
+    fn spread(&self, n: usize, job: &(dyn Fn(usize) + Sync));
+}
+
+/// Two-pass restore (symlink-last) of `n` outputs, `one(i)` restoring index
+/// `i`. Pass 1 attempts every index (at once under `ctx.spread`); once it is
+/// done, pass 2 retries its misses in order, so a symlink whose target pass 1
+/// materialised now resolves.
+fn restore_two_pass(ctx: &RestoreCtx, n: usize, one: impl Fn(usize) -> bool + Sync) -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let missed: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+    let pass1 = |i: usize| {
+        if !one(i) {
+            missed[i].store(true, Relaxed);
+        }
+    };
+    match ctx.spread {
+        Some(s) => s.spread(n, &pass1),
+        None => (0..n).for_each(pass1),
+    }
+    (0..n).filter(|&i| missed[i].load(Relaxed)).all(one)
 }
 
 /// Check if a cook layer (with output) needs to rebuild.
@@ -619,10 +650,9 @@ pub fn restorable(rel: &str) -> bool {
 /// that rewrites BOTH the artifact bytes and its sidecar (the both-rewritten
 /// case the sidecar `VerifyingReader` deliberately leaves out of scope, see
 /// `ArtifactMeta::content_hash` / CS-0054 §2; cf. spec §8.6 cache integrity).
-/// The cold `fetch_by_key` path has no local record to pin against and passes
-/// `None`, relying solely on `get_with_meta`'s `VerifyingReader` — unchanged
-/// from prior behaviour. Returns false on any miss/error (caller falls back to
-/// rebuild).
+/// The shared-store paths ([`restore_all`]) pin to the hash the unit's
+/// manifest records instead, and pass `None` only where it records none.
+/// Returns false on any miss/error (caller falls back to rebuild).
 ///
 /// COOK-233 CONSTRAINT — file restore MUST stay a byte copy (stream to tmp ->
 /// rename), never a hardlink or reflink of the CAS blob. The
@@ -692,7 +722,11 @@ fn restore_one(
             // EOF, the warm-path xxh3 anchor below) land BEFORE the rename, so
             // tampered bytes only ever exist under the tmp name, never at the
             // output path.
-            let tmp = abs.with_extension("cook.tmp");
+            // The whole name plus a suffix: same-stem outputs (game.sfc, game.sym)
+            // restore at once and must not share a temp file.
+            let mut tmp = abs.clone().into_os_string();
+            tmp.push(".cook.tmp");
+            let tmp = std::path::PathBuf::from(tmp);
             let copied = (|| {
                 // A fresh file, never one a planted link at the temp name points to.
                 let _ = std::fs::remove_file(&tmp);
@@ -713,8 +747,14 @@ fn restore_one(
             })();
             let ok = match (copied, expected_content_hash) {
                 (None, _) => false,
-                (Some(h), Some(expected)) => h == expected,
-                (Some(_), None) => true,
+                (Some(h), Some(expected)) if h != expected => {
+                    tracing::warn!(
+                        "cache restore: artifact {} does not match its recorded content hash; treating as miss",
+                        hex::encode(artifact_k)
+                    );
+                    false
+                }
+                (Some(_), _) => true,
             };
             if !ok || std::fs::rename(&tmp, abs).is_err() {
                 let _ = std::fs::remove_file(&tmp);
@@ -757,24 +797,10 @@ fn try_restore(
     // misses are retried in pass 2 so a symlink whose target was materialised
     // earlier in pass 1 now resolves. Integrity for each restored file is
     // pinned to the locally-trusted `StepEntry` hash via `restore_one`'s
-    // `expected_content_hash` (spec §8.6) — the warm-path defence the cold
-    // `fetch_by_key` path cannot provide.
-    let mut pending: Vec<usize> = Vec::new();
-    for &idx in needs_restore {
-        let path = current_outputs[idx];
-        let artifact_k = crate::cas_backend::artifact_key(&cloud_k, idx as u32, path);
-        if !restore_one(
-            ctx.backend,
-            &artifact_k,
-            path,
-            working_dir,
-            ctx.declared_outputs,
-            Some(entry.outputs[idx].hash),
-        ) {
-            pending.push(idx);
-        }
-    }
-    let restored = pending.into_iter().all(|idx| {
+    // `expected_content_hash` (spec §8.6); the shared-store paths pin to the
+    // manifest's recorded hash instead (`restore_all`).
+    let restored = restore_two_pass(ctx, needs_restore.len(), |i| {
+        let idx = needs_restore[i];
         let path = current_outputs[idx];
         let artifact_k = crate::cas_backend::artifact_key(&cloud_k, idx as u32, path);
         restore_one(
@@ -786,8 +812,13 @@ fn try_restore(
             Some(entry.outputs[idx].hash),
         )
     });
-    let links_ok = restored_links_reach_files(working_dir, needs_restore.iter().map(|&i| current_outputs[i]));
-    restored && links_ok
+    let paths: Vec<&str> = needs_restore.iter().map(|&i| current_outputs[i]).collect();
+    let hashes: Vec<Option<u64>> = needs_restore.iter().map(|&i| Some(entry.outputs[i].hash)).collect();
+    // Both checks always run, in this order: each removes what it rejects, even
+    // after a miss, and the link check then catches what those removals strand.
+    let recorded_ok = matches_recorded(&cloud_k, &paths, &hashes, working_dir);
+    let links_ok = restored_links_reach_files(working_dir, &paths);
+    restored && links_ok && recorded_ok
 }
 
 /// Every link among the just-restored `paths` must reach a regular file; one
@@ -796,19 +827,30 @@ fn try_restore(
 /// and links to directories (`out/a/x -> ../b` beside `out/b/y -> ../a`) are
 /// how a store makes every walk that follows links over the output loop.
 /// Judged after the whole restore, as the kernel follows them then: a link's
-/// target can itself be restored, as a link or a directory, after it.
-fn restored_links_reach_files<'a>(working_dir: &Path, paths: impl Iterator<Item = &'a str>) -> bool {
+/// target can itself be restored, as a link or a directory, after it. Runs
+/// last, after [`matches_recorded`], and rescans until a pass removes nothing:
+/// removing a link only makes lookups through it fail, never redirects one, so
+/// at the fixed point every link left reaches a file, and the same bytes it
+/// reached when it was judged against its recorded hash (`y -> x/f` with
+/// `x -> d` passes until `x`, a link to a directory, is removed).
+fn restored_links_reach_files(working_dir: &Path, paths: &[impl AsRef<str>]) -> bool {
     let mut ok = true;
-    for rel in paths.filter(|rel| restorable(rel)) {
-        let abs = working_dir.join(cook_contracts::pathlaw::normalize(Path::new(rel)));
-        let is_link = std::fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink());
-        if is_link && !std::fs::metadata(&abs).is_ok_and(|m| m.is_file()) {
-            tracing::warn!("cache restore: symlink {rel:?} does not reach a file; treating as miss");
-            let _ = std::fs::remove_file(&abs);
-            ok = false;
+    loop {
+        let mut removed = false;
+        for rel in paths.iter().map(AsRef::as_ref).filter(|rel| restorable(rel)) {
+            let abs = working_dir.join(cook_contracts::pathlaw::normalize(Path::new(rel)));
+            let is_link = std::fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink());
+            if is_link && !std::fs::metadata(&abs).is_ok_and(|m| m.is_file()) {
+                tracing::warn!("cache restore: symlink {rel:?} does not reach a file; treating as miss");
+                // Rescan only after a removal that happened: a failed one cannot loop.
+                removed |= std::fs::remove_file(&abs).is_ok();
+                ok = false;
+            }
+        }
+        if !removed {
+            return ok;
         }
     }
-    ok
 }
 
 /// COOK-278: the result of a successful [`fetch_by_key`] restore. The caller
@@ -1024,15 +1066,7 @@ pub fn fetch_by_key(
     if output_paths.is_empty() {
         return None;
     }
-    let declared_key = crate::cas_backend::cloud_key(&crate::cas_backend::CloudKeyInputs {
-        schema_version: CACHE_VERSION,
-        recipe_namespace: ctx.recipe_namespace,
-        command_hash,
-        env_contribution,
-        seal_contribution,
-        declared_outputs: ctx.declared_outputs,
-        sorted_input_content_hashes, // declared-only, exactly as passed
-    });
+    let declared_key = unit_cloud_key(ctx, command_hash, env_contribution, seal_contribution, sorted_input_content_hashes); // declared-only, exactly as passed
     // Candidate discovered-input sets. A unit without discovered_inputs has
     // exactly one candidate: the empty set (full key == declared key).
     let candidates: Vec<Vec<String>> = match discovered_inputs {
@@ -1077,22 +1111,14 @@ pub fn fetch_by_key(
             }
             full_hashes.sort();
         }
-        let cloud_k = crate::cas_backend::cloud_key(&crate::cas_backend::CloudKeyInputs {
-            schema_version: CACHE_VERSION,
-            recipe_namespace: ctx.recipe_namespace,
-            command_hash,
-            env_contribution,
-            seal_contribution,
-            declared_outputs: ctx.declared_outputs,
-            sorted_input_content_hashes: &full_hashes,
-        });
+        let cloud_k = unit_cloud_key(ctx, command_hash, env_contribution, seal_contribution, &full_hashes);
         let depfile = discovered_inputs.map(|di| di.from.as_str());
-        let Some((restore_list, observation)) =
+        let Some((restore_list, hashes, observation)) =
             restore_list(ctx.backend, &cloud_k, ctx.declared_outputs, output_paths, depfile)
         else {
             continue;
         };
-        if restore_all(ctx, &cloud_k, &restore_list, working_dir) {
+        if restore_all(ctx, &cloud_k, &restore_list, &hashes, working_dir) {
             return Some(FetchOutcome {
                 restored_outputs: restore_list,
                 discovered_paths: set,
@@ -1104,9 +1130,167 @@ pub fn fetch_by_key(
     None
 }
 
-/// The list of outputs to restore for one candidate key, and the observation
-/// its manifest carries. The one place this is decided, for the fetch and for
-/// `cook why` alike:
+/// The cloud key `fetch_by_key` and [`cold_probe`] compose; one place so they cannot drift.
+fn unit_cloud_key(
+    ctx: &RestoreCtx,
+    command_hash: u64,
+    env_contribution: u64,
+    seal_contribution: u64,
+    sorted_input_content_hashes: &[u64],
+) -> crate::cas_backend::CloudKey {
+    crate::cas_backend::cloud_key(&crate::cas_backend::CloudKeyInputs {
+        schema_version: CACHE_VERSION,
+        recipe_namespace: ctx.recipe_namespace,
+        command_hash,
+        env_contribution,
+        seal_contribution,
+        declared_outputs: ctx.declared_outputs,
+        sorted_input_content_hashes,
+    })
+}
+
+/// What a cold [`fetch_by_key`] would read for a unit it probes by exactly one key.
+pub struct ColdProbe {
+    /// The key whose manifest `fetch_by_key` reads.
+    pub cloud_key: crate::cas_backend::CloudKey,
+    /// The artifact keys of the caller-list restore, in index order.
+    pub artifact_keys: Vec<crate::cas_backend::CloudKey>,
+}
+
+/// The keys a cold `fetch_by_key` with these arguments would read, so a caller
+/// can learn from one presence query that it will miss. `Some` only when
+/// `fetch_by_key` probes exactly one candidate key with the caller's fixed
+/// list: outputs given, no discovered inputs, no module loading, and every
+/// declared output a literal ([`caller_list_is_fixed`]); `None` otherwise.
+///
+/// The index-0 rule: literal outputs resolve verbatim in declared order at
+/// publish, so any honest manifest's restore list starts with
+/// `(0, output_paths[0])`, the same artifact `artifact_keys[0]` names. When
+/// that artifact is absent every candidate restore (manifest list or caller
+/// list) fails on its first read, so `fetch_by_key` returns `None` whether or
+/// not the manifest exists, and the manifest read may be skipped.
+#[allow(clippy::too_many_arguments)]
+pub fn cold_probe(
+    ctx: &RestoreCtx,
+    command_hash: u64,
+    env_contribution: u64,
+    seal_contribution: u64,
+    sorted_input_content_hashes: &[u64],
+    output_paths: &[&str],
+    discovered_inputs: Option<&cook_contracts::DiscoveredInputs>,
+    may_load_modules: bool,
+) -> Option<ColdProbe> {
+    if !probed_by_one_key(ctx, output_paths, discovered_inputs, may_load_modules) {
+        return None;
+    }
+    let cloud_key = unit_cloud_key(ctx, command_hash, env_contribution, seal_contribution, sorted_input_content_hashes);
+    let artifact_keys = output_paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| crate::cas_backend::artifact_key(&cloud_key, i as u32, p))
+        .collect();
+    Some(ColdProbe { cloud_key, artifact_keys })
+}
+
+/// Whether `fetch_by_key` probes this unit by exactly one candidate key: outputs
+/// given, no discovered inputs, no module loading, every declared output a literal.
+fn probed_by_one_key(
+    ctx: &RestoreCtx,
+    output_paths: &[&str],
+    discovered_inputs: Option<&cook_contracts::DiscoveredInputs>,
+    may_load_modules: bool,
+) -> bool {
+    !output_paths.is_empty()
+        && discovered_inputs.is_none()
+        && !may_load_modules
+        && caller_list_is_fixed(ctx.declared_outputs, None)
+}
+
+/// A shared manifest hit that carries output hashes: enough for a dependent to
+/// compose its own key without the artifacts being downloaded.
+pub struct ManifestHit {
+    pub cloud_key: crate::cas_backend::CloudKey,
+    pub restore_list: Vec<String>,
+    /// xxh3 content hash of each restore-list path, aligned with `restore_list`.
+    pub output_hashes: Vec<u64>,
+    pub observation: Option<cook_contracts::cache::observation::Observation>,
+}
+
+/// Why [`manifest_hit`] has no hit.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ManifestMiss {
+    /// The store answered that no manifest exists under this key, so a normal
+    /// `fetch_by_key` would read the same absence again.
+    Absent(crate::cas_backend::CloudKey),
+    /// Anything else: not a one-key unit, a backend error, a forged manifest,
+    /// or one lacking a hash. Nothing is learned about the store.
+    Unusable,
+}
+
+/// One `get_manifest`, no artifact reads. A hit only for a unit probed by one
+/// key ([`cold_probe`]'s eligibility) whose manifest is present, passes the
+/// forgery check ([`manifest_outputs`]) and records a hash for every path it
+/// would restore. Every miss is safe: the caller takes the ordinary
+/// [`fetch_by_key`]. [`ManifestMiss::Absent`] only for a definite `Ok(None)`;
+/// a backend error is [`ManifestMiss::Unusable`], as are a unit with no
+/// outputs, discovered inputs, module loading or a pattern output (several
+/// candidate keys, or an unfixed list), a forged manifest, and a manifest from
+/// before hashes were recorded (or one listing an empty dir) that lacks a hash
+/// for a restore path. Extra `output_hashes` entries are ignored.
+#[allow(clippy::too_many_arguments)]
+pub fn manifest_hit(
+    ctx: &RestoreCtx,
+    command_hash: u64,
+    env_contribution: u64,
+    seal_contribution: u64,
+    sorted_input_content_hashes: &[u64],
+    output_paths: &[&str],
+    discovered_inputs: Option<&cook_contracts::DiscoveredInputs>,
+    may_load_modules: bool,
+) -> Result<ManifestHit, ManifestMiss> {
+    if !probed_by_one_key(ctx, output_paths, discovered_inputs, may_load_modules) {
+        return Err(ManifestMiss::Unusable);
+    }
+    let cloud_key = unit_cloud_key(ctx, command_hash, env_contribution, seal_contribution, sorted_input_content_hashes);
+    let m = match ctx.backend.get_manifest(&cloud_key) {
+        Ok(Some(m)) => m,
+        Ok(None) => return Err(ManifestMiss::Absent(cloud_key)),
+        Err(_) => return Err(ManifestMiss::Unusable),
+    };
+    let unusable = || ManifestMiss::Unusable;
+    let restore_list = manifest_outputs(&cloud_key, &m, None, ctx.declared_outputs).ok_or_else(unusable)?;
+    let output_hashes = recorded_hashes(&m, &restore_list).into_iter().collect::<Option<Vec<u64>>>().ok_or_else(unusable)?;
+    Ok(ManifestHit { cloud_key, restore_list, output_hashes, observation: m.observation })
+}
+
+/// Restore a [`ManifestHit`]'s outputs, each checked against its recorded
+/// hash by [`restore_all`]. `false` on any failure, leaving whatever was
+/// already written: the caller falls back to a normal fetch or rebuild, which
+/// overwrites it.
+pub fn restore_manifest_hit(ctx: &RestoreCtx, hit: &ManifestHit, working_dir: &Path) -> bool {
+    let hashes: Vec<Option<u64>> = hit.output_hashes.iter().copied().map(Some).collect();
+    restore_all(ctx, &hit.cloud_key, &hit.restore_list, &hashes, working_dir)
+}
+
+/// The content hash `m` records for each path of `list`, aligned with it;
+/// `None` for a path it records none for (a manifest from before CS-0279).
+/// The one lookup both the manifest walk and the fetch
+/// verify restored bytes against.
+fn recorded_hashes(m: &crate::cas_backend::DeterminantManifest, list: &[String]) -> Vec<Option<u64>> {
+    list.iter().map(|p| m.output_hashes.get(p).copied()).collect()
+}
+
+/// Whether the caller's own output list is the whole restore list when no
+/// manifest supplies one: no depfile adds outputs and no declared output is a
+/// pattern or directory that resolves to more.
+pub fn caller_list_is_fixed(declared_outputs: &[&str], depfile: Option<&str>) -> bool {
+    depfile.is_none() && !declared_outputs.iter().any(|s| cook_contracts::pathlaw::is_terminal_output(s))
+}
+
+/// The list of outputs to restore for one candidate key, the content hash its
+/// manifest records for each (aligned; `None` where it records none, and for
+/// every path of the caller's list), and the observation its manifest carries.
+/// The one place this is decided, for the fetch and for `cook why` alike:
 /// 1. a usable manifest's list ([`manifest_outputs`]);
 /// 2. otherwise (manifest absent, or rejected as forged) the caller's list,
 ///    but only when every DECLARED output is a literal path and the unit has
@@ -1119,14 +1303,15 @@ pub fn restore_list(
     declared_outputs: &[&str],
     caller_outputs: &[&str],
     depfile: Option<&str>,
-) -> Option<(Vec<String>, Option<cook_contracts::cache::observation::Observation>)> {
+) -> Option<(Vec<String>, Vec<Option<u64>>, Option<cook_contracts::cache::observation::Observation>)> {
     if let Some(m) = backend.get_manifest(key).ok().flatten()
         && let Some(list) = manifest_outputs(key, &m, depfile, declared_outputs)
     {
-        return Some((list, m.observation));
+        let hashes = recorded_hashes(&m, &list);
+        return Some((list, hashes, m.observation));
     }
-    let fixed = depfile.is_none() && !declared_outputs.iter().any(|s| cook_contracts::pathlaw::is_terminal_output(s));
-    fixed.then(|| (caller_outputs.iter().map(|s| (*s).to_string()).collect(), None))
+    caller_list_is_fixed(declared_outputs, depfile)
+        .then(|| (caller_outputs.iter().map(|s| (*s).to_string()).collect(), vec![None; caller_outputs.len()], None))
 }
 
 /// The outputs a key's determinant manifest says to restore, in publish index
@@ -1157,43 +1342,104 @@ pub fn manifest_outputs(
     Some(list)
 }
 
-/// Two-pass restore (symlink-last), mirroring `try_restore`. The fetch path
-/// has no local `StepEntry` to pin against, so `expected_content_hash` is
-/// `None`: integrity rests solely on `get_with_meta`'s `VerifyingReader`
-/// (CS-0054 verify-on-restore).
+/// Two-pass restore (symlink-last), mirroring `try_restore`, for every
+/// restore from the shared store. `hashes` (aligned with `paths`) is what the
+/// unit's manifest records: the store controls an artifact's bytes and its
+/// sidecar alike, so the sidecar's `VerifyingReader` (CS-0054) only catches
+/// damage, and the recorded hash is what catches a rewrite. A file is pinned
+/// in-stream by `restore_one`, before it reaches the output path; what that
+/// cannot see is checked once everything is restored ([`matches_recorded`]).
+/// `None` (no manifest, or one recording no hash) leaves only the sidecar.
 fn restore_all(
     ctx: &RestoreCtx,
     cloud_k: &crate::cas_backend::CloudKey,
     paths: &[String],
+    hashes: &[Option<u64>],
     working_dir: &std::path::Path,
 ) -> bool {
-    let mut pending: Vec<usize> = Vec::new();
-    for (idx, path) in paths.iter().enumerate() {
-        let artifact_k = crate::cas_backend::artifact_key(cloud_k, idx as u32, path);
-        if !restore_one(ctx.backend, &artifact_k, path, working_dir, ctx.declared_outputs, None) {
-            pending.push(idx);
-        }
-    }
-    let restored = pending.into_iter().all(|idx| {
+    let restored = restore_two_pass(ctx, paths.len(), |idx| {
         let path = &paths[idx];
         let artifact_k = crate::cas_backend::artifact_key(cloud_k, idx as u32, path);
-        restore_one(ctx.backend, &artifact_k, path, working_dir, ctx.declared_outputs, None)
+        restore_one(ctx.backend, &artifact_k, path, working_dir, ctx.declared_outputs, hashes[idx])
     });
-    let links_ok = restored_links_reach_files(working_dir, paths.iter().map(String::as_str));
-    restored && links_ok
+    // Both checks always run, in this order (see `try_restore`).
+    let recorded_ok = matches_recorded(cloud_k, paths, hashes, working_dir);
+    let links_ok = restored_links_reach_files(working_dir, paths);
+    restored && links_ok && recorded_ok
+}
+
+/// What [`restore_one`]'s in-stream pin cannot judge: a path restored as a
+/// link must reach bytes hashing to its recorded hash (the hash of a link
+/// output is its target's content), and one restored as a directory must
+/// record the hash-0 directory convention, so a store cannot turn a file into
+/// a link to another output or into an empty directory. Regular files were
+/// pinned already and are not read again. A link or directory that fails is
+/// removed, as [`restored_links_reach_files`] does, so the rebuild that
+/// follows never writes through it. The warning names the key only. Every
+/// restore runs it, whatever else failed: [`try_restore`] against the local
+/// entry's hashes, [`restore_all`] against the manifest's.
+fn matches_recorded(
+    cloud_k: &crate::cas_backend::CloudKey,
+    paths: &[impl AsRef<str>],
+    hashes: &[Option<u64>],
+    working_dir: &Path,
+) -> bool {
+    let mut ok = true;
+    for (p, h) in paths.iter().zip(hashes) {
+        let Some(h) = *h else { continue };
+        let rel = cook_contracts::pathlaw::normalize(Path::new(p.as_ref()));
+        // A path `restore_one` refuses was never restored and is not ours to remove.
+        if !restorable(p.as_ref()) || !no_link_on_the_way(working_dir, rel.parent().unwrap_or(Path::new(""))) {
+            ok = false;
+            continue;
+        }
+        let abs = working_dir.join(rel);
+        let good = match std::fs::symlink_metadata(&abs) {
+            Ok(m) if m.file_type().is_file() => true,
+            Ok(m) if m.is_dir() => {
+                let good = h == 0;
+                if !good {
+                    let _ = std::fs::remove_dir(&abs);
+                }
+                good
+            }
+            Ok(_) => {
+                let good = hash_file(&abs) == Some(h);
+                if !good {
+                    let _ = std::fs::remove_file(&abs);
+                }
+                good
+            }
+            Err(_) => false,
+        };
+        ok &= good;
+    }
+    if !ok {
+        tracing::warn!(
+            "cache restore for key {}: an output does not match its recorded content hash; treating as miss",
+            hex::encode(cloud_k)
+        );
+    }
+    ok
 }
 
 /// Hash each declared input path's on-disk content, sorted ascending. Returns
 /// None if any declared input is missing (the unit cannot be a clean hit).
 pub fn hash_input_paths(input_paths: &[&str], working_dir: &std::path::Path) -> Option<Vec<u64>> {
-    let mut hashes = Vec::with_capacity(input_paths.len());
-    for p in input_paths {
-        let abs = working_dir.join(p);
-        match hash_file(&abs) {
-            Some(h) => hashes.push(h),
-            None => return None,
-        }
-    }
+    hash_input_paths_with(input_paths, working_dir, |_| None)
+}
+
+/// [`hash_input_paths`] where `predicted` may supply a path's hash (an upstream
+/// output not on disk yet); the disk is read only for paths it declines.
+pub fn hash_input_paths_with(
+    input_paths: &[&str],
+    working_dir: &std::path::Path,
+    predicted: impl Fn(&str) -> Option<u64>,
+) -> Option<Vec<u64>> {
+    let mut hashes = input_paths
+        .iter()
+        .map(|p| predicted(p).or_else(|| hash_file(&working_dir.join(p))))
+        .collect::<Option<Vec<u64>>>()?;
     hashes.sort();
     Some(hashes)
 }

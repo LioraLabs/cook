@@ -224,7 +224,12 @@ pub fn determinant_drift(
 /// addressed under the old keyability rule.
 /// 11 → 12: local file records carry strong metadata observations. Old mtime-only
 /// observations cannot authorize a content-hash shortcut.
-pub const RECORD_SCHEMA_VERSION: u32 = 12;
+///
+/// 12 → 13 (CS-0279). The determinant manifest records each output's content
+/// hash, which consumers fold into dependents' keys. Every shared key moves, so
+/// no manifest written without those hashes is ever read. Superseded indexes
+/// are swept, not migrated (CS-0166).
+pub const RECORD_SCHEMA_VERSION: u32 = 13;
 
 #[cfg(test)]
 #[path = "tests/record_tests.rs"]

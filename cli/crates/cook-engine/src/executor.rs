@@ -768,8 +768,11 @@ pub fn execute_dag(
 
     /// Outcome of the per-node cache check (COOK-162).
     enum CacheDecision {
-        /// Served from cache (local hit, drift-restore, or cold fetch-by-key). Skip execution.
-        Hit,
+        /// Served from cache (local hit, drift-restore, cold fetch-by-key, or a
+        /// verified warm-walk hit). Skip execution.
+        /// `shared`: the store served it with its observation, so it holds the entry
+        /// and the backfill need not ask.
+        Hit { shared: bool },
         /// Not in cache; dispatch the unit normally. Carries the warm re-run
         /// attribution (COOK-276): which determinant changed since the unit's
         /// previous record, rendered as a one-line cause fragment — `None` for
@@ -880,7 +883,7 @@ pub fn execute_dag(
             if let Some(updated_entry) = updated {
                 cm.update_step(&meta.recipe_name, &meta.cache_key, updated_entry);
             }
-            return CacheDecision::Hit;
+            return CacheDecision::Hit { shared: false };
         }
         let cause = match &result {
             RebuildResult::Rebuild(reason) => reason
@@ -964,7 +967,7 @@ pub fn execute_dag(
                         observed: Some(observation),
                     },
                 );
-                return CacheDecision::Hit;
+                return CacheDecision::Hit { shared: true };
             }
         }
         if meta.sharing.is_pinned() {
@@ -972,6 +975,74 @@ pub fn execute_dag(
         } else {
         CacheDecision::Miss(cause)
     }
+    }
+
+    /// The local index's answer for a unit: the one lookup the cache check, the
+    /// cold-probe prefilter and the warm walk all ask the same way.
+    fn local_step(cm: &ThreadSafeCacheManager, meta: &cook_contracts::CacheMeta) -> cook_cache::manager::StepLookup {
+        let identity = cook_contracts::cache::local_key::producing_identity(&meta.output_paths)
+            .unwrap_or_default();
+        cm.lookup_step(&meta.recipe_name, &meta.cache_key, &identity)
+    }
+
+    /// The StepEntry a fresh execution would have written, for a unit whose
+    /// outputs were just restored from the shared store, hashed from the bytes
+    /// on disk. The entry is complete (declared and discovered inputs, the
+    /// RESTORED output list), so the next unchanged run is a plain local skip
+    /// instead of a perpetual refetch. Complete-or-nothing: a path that cannot
+    /// be recorded yields `None` rather than a partial list whose artifact
+    /// indices would misalign. Records the RESOLVED declaration, the same list
+    /// the unit was judged against.
+    fn restored_step_entry(
+        work_node: &WorkNode,
+        resolved_inputs: &[String],
+        discovered_paths: &[String],
+        module_paths: &[String],
+        restored_outputs: &[String],
+        observed: Option<cook_contracts::cache::observation::Observation>,
+        seal_contribution: u64,
+    ) -> Option<cook_cache::StepEntry> {
+        let meta = work_node.cache_meta.as_ref()?;
+        let file_record = |p: &str| cook_cache::record_file(p, &work_node.working_dir);
+        // A cold fetch restores the outputs; recording the entry gives the
+        // prior-output snapshot (§17.7) something to sweep orphans from after
+        // a fresh clone or a lost `.cook`. Restored outputs can include
+        // empty-dir records; record those with the same hash-0 convention
+        // publish uses.
+        let output_record = |p: &str| {
+            let abs = work_node.working_dir.join(p);
+            if abs.is_dir() {
+                Some(cook_cache::FileRecord {
+                    identity: None,
+                    path: p.into(),
+                    mtime: cook_cache::stat_mtime(&abs).unwrap_or(0),
+                    hash: 0,
+                })
+            } else {
+                file_record(p)
+            }
+        };
+        // The RESOLVED declaration (§17.1.1.2), the list the unit was judged
+        // against: a pattern entry names no file, so recording the declared
+        // strings would fail the whole record.
+        let inputs: Vec<_> = resolved_inputs
+            .iter()
+            .chain(discovered_paths)
+            .map(|p| file_record(p))
+            .collect::<Option<_>>()?;
+        // CS-0204: the module set whose content composed the key that hit, kept
+        // in its own field so the next local check judges it as module source.
+        let module_inputs = module_paths.iter().map(|p| file_record(p)).collect::<Option<_>>()?;
+        let outputs = restored_outputs.iter().map(|p| output_record(p)).collect::<Option<_>>()?;
+        Some(cook_cache::StepEntry {
+            inputs,
+            outputs,
+            command_hash: meta.command_hash,
+            env_contribution: meta.env_contribution,
+            seal_contribution,
+            module_inputs,
+            observed,
+        })
     }
 
     // ----- helper: check cache for a work node -----
@@ -995,6 +1066,7 @@ pub fn execute_dag(
         cache_managers: &BTreeMap<String, Arc<ThreadSafeCacheManager>>,
         cache_ctx: &CacheContext,
         probe_store: &cook_probe::store::ProbeValueStore,
+        gate: &RequestGate,
     ) -> CacheDecision {
         let probe_store = &probe_store.for_recipe(&work_node.recipe_name);
         use cook_contracts::cache::record::{cacheability, Cacheability};
@@ -1029,9 +1101,7 @@ pub fn execute_dag(
         // which would present the dominant "env value flipped" warm re-run as
         // an unattributable cold build. A sibling entry under the same output
         // identity is proof of history: attribute the miss to env (COOK-276).
-        let identity = cook_contracts::cache::local_key::producing_identity(&meta.output_paths)
-            .unwrap_or_default();
-        let lookup = cm.lookup_step(&meta.recipe_name, &meta.cache_key, &identity);
+        let lookup = local_step(cm, meta);
         let entry = lookup.entry.as_ref();
         let env_moved_key = lookup.env_moved_key;
         // CS-0085 §17.6: when any declared output is a glob pattern AND a prior
@@ -1061,187 +1131,129 @@ pub fn execute_dag(
         );
         let input_refs: Vec<&str> = resolved_inputs.iter().map(|s| s.as_str()).collect();
         let current_outputs: Vec<&str> = current_outputs_storage.iter().map(|s| s.as_str()).collect();
-        let recipe_namespace =
-            recipe_namespace(&meta.project_id, &meta.cookfile_path, &meta.recipe_name);
-        let declared_outputs: Vec<&str> = meta.output_paths.iter().map(String::as_str).collect();
-        let restore_ctx = RestoreCtx {
-            backend: cache_ctx.backend.as_ref(),
-            recipe_namespace: &recipe_namespace,
-            declared_outputs: &declared_outputs,
-        };
-        // COOK-161: fold the effective seal set's probe values (materialised
-        // by now — the unit depends on its sealed probes) into the key.
-        let seal_contrib = crate::seal::seal_contribution(&meta.seal_keys, probe_store);
-        // COOK-162 §3: a `local` unit MUST NOT consult the shared backend at all
-        // — not even on drift restore. Withholding the RestoreCtx confines it to
-        // the local StepEntry index.
-        let restore_arg = if meta.sharing.is_local() { None } else { Some(&restore_ctx) };
-        let (result, updated) = needs_rebuild_cook(
-            entry,
-            &input_refs,
-            &current_outputs,
-            meta.command_hash,
-            meta.env_contribution,
-            seal_contrib,
-            &work_node.working_dir,
-            restore_arg,
-            meta.discovered_inputs.as_ref(),
-            meta.record,
-        );
-        if matches!(result, RebuildResult::Skip) {
-            // CS-0119: on a cache hit, reconcile directory outputs to exactly
-            // the recorded set so a hit is byte-identical to a fresh build
-            // (strays dropped into the dir between runs are swept out).
-            if let Some(ref e) = updated {
+        with_restore_ctx(meta, cache_ctx, Some(gate), |restore_ctx, _| {
+            // COOK-161: fold the effective seal set's probe values (materialised
+            // by now — the unit depends on its sealed probes) into the key.
+            let seal_contrib = crate::seal::seal_contribution(&meta.seal_keys, probe_store);
+            // COOK-162 §3: a `local` unit MUST NOT consult the shared backend at all
+            // — not even on drift restore. Withholding the RestoreCtx confines it to
+            // the local StepEntry index.
+            let restore_arg = if meta.sharing.is_local() { None } else { Some(restore_ctx) };
+            let (result, updated) = needs_rebuild_cook(
+                entry,
+                &input_refs,
+                &current_outputs,
+                meta.command_hash,
+                meta.env_contribution,
+                seal_contrib,
+                &work_node.working_dir,
+                restore_arg,
+                meta.discovered_inputs.as_ref(),
+                meta.record,
+            );
+            if matches!(result, RebuildResult::Skip) {
+                // CS-0119: on a cache hit, reconcile directory outputs to exactly
+                // the recorded set so a hit is byte-identical to a fresh build
+                // (strays dropped into the dir between runs are swept out).
+                if let Some(ref e) = updated {
+                    let kept: std::collections::BTreeSet<String> =
+                        e.outputs.iter().map(|r| r.path.to_string()).collect();
+                    for entry in &meta.output_paths {
+                        if let Some(root) = entry.strip_suffix('/') {
+                            cook_cache::reconcile_dir_output(&work_node.working_dir, root, &kept);
+                        }
+                    }
+                }
+                if let Some(updated_entry) = updated {
+                    cm.update_step(&meta.recipe_name, &meta.cache_key, updated_entry);
+                }
+                return CacheDecision::Hit { shared: false };
+            }
+            // RebuildResult::Rebuild — a local miss (includes a cold entry == None).
+            // COOK-276: name the changed determinant. NoCacheEntry normally means
+            // cold (no attribution), unless the env-in-key probe above found the
+            // unit's history parked under a different env suffix.
+            let cause = match &result {
+                RebuildResult::Rebuild(reason) => reason
+                    .cause_summary()
+                    .or_else(|| env_moved_key.then(|| "env changed".to_string())),
+                RebuildResult::Skip => None,
+            };
+            // COOK-162 §3: `local` units never reach the backend, so a local miss is
+            // a plain Miss → rebuild.
+            if meta.sharing.is_local() {
+                return CacheDecision::Miss(cause);
+            }
+            // Shared unit: attempt a cold fetch-by-key from the backend by
+            // recomputing the one key from the declared inputs. A declared input
+            // that is missing on disk means the unit cannot be a clean hit; treat it
+            // as a backend miss.
+            let input_hashes = match cook_cache::hash_input_paths(&input_refs, &work_node.working_dir) {
+                Some(h) => h,
+                None => {
+                    return if meta.sharing.is_pinned() {
+                        CacheDecision::PinnedColdMiss
+                    } else {
+                        CacheDecision::Miss(cause)
+                    };
+                }
+            };
+            if let Some(outcome) = cook_cache::fetch_by_key(
+                restore_ctx,
+                meta.command_hash,
+                meta.env_contribution,
+                seal_contrib,
+                &input_hashes,
+                &current_outputs,
+                &work_node.working_dir,
+                meta.discovered_inputs.as_ref(),
+                work_node.payload.as_ref().is_some_and(WorkPayload::evaluates_lua),
+            ) {
+                // Without a manifest observation the store may lack the observation
+                // artifact, so the backfill still asks.
+                let shared = outcome.observation.is_some();
+                let restored: std::collections::BTreeSet<&str> =
+                    outcome.restored_outputs.iter().map(|s| s.as_str()).collect();
+                // COOK-278: a fetch hit must be byte-identical to a fresh build.
+                // On a warm revert the PREVIOUS build's concrete outputs are still
+                // on disk (content-dependent filenames — stale Next.js chunks);
+                // sweep every previously-recorded output the restore didn't
+                // rewrite, then reconcile `dir/` subtrees to exactly the restored
+                // set (CS-0119 parity with the plain-hit path).
+                if let Some(prior) = entry {
+                    cook_cache::remove_stale_outputs(
+                        &work_node.working_dir,
+                        prior.outputs.iter().map(|rec| &*rec.path),
+                        &restored,
+                    );
+                }
                 let kept: std::collections::BTreeSet<String> =
-                    e.outputs.iter().map(|r| r.path.to_string()).collect();
-                for entry in &meta.output_paths {
-                    if let Some(root) = entry.strip_suffix('/') {
+                    outcome.restored_outputs.iter().cloned().collect();
+                for out in &meta.output_paths {
+                    if let Some(root) = out.strip_suffix('/') {
                         cook_cache::reconcile_dir_output(&work_node.working_dir, root, &kept);
                     }
                 }
-            }
-            if let Some(updated_entry) = updated {
-                cm.update_step(&meta.recipe_name, &meta.cache_key, updated_entry);
-            }
-            return CacheDecision::Hit;
-        }
-        // RebuildResult::Rebuild — a local miss (includes a cold entry == None).
-        // COOK-276: name the changed determinant. NoCacheEntry normally means
-        // cold (no attribution), unless the env-in-key probe above found the
-        // unit's history parked under a different env suffix.
-        let cause = match &result {
-            RebuildResult::Rebuild(reason) => reason
-                .cause_summary()
-                .or_else(|| env_moved_key.then(|| "env changed".to_string())),
-            RebuildResult::Skip => None,
-        };
-        // COOK-162 §3: `local` units never reach the backend, so a local miss is
-        // a plain Miss → rebuild.
-        if meta.sharing.is_local() {
-            return CacheDecision::Miss(cause);
-        }
-        // Shared unit: attempt a cold fetch-by-key from the backend by
-        // recomputing the one key from the declared inputs. A declared input
-        // that is missing on disk means the unit cannot be a clean hit; treat it
-        // as a backend miss.
-        let input_hashes = match cook_cache::hash_input_paths(&input_refs, &work_node.working_dir) {
-            Some(h) => h,
-            None => {
-                return if meta.sharing.is_pinned() {
-                    CacheDecision::PinnedColdMiss
-                } else {
-                    CacheDecision::Miss(cause)
-                };
-            }
-        };
-        if let Some(outcome) = cook_cache::fetch_by_key(
-            &restore_ctx,
-            meta.command_hash,
-            meta.env_contribution,
-            seal_contrib,
-            &input_hashes,
-            &current_outputs,
-            &work_node.working_dir,
-            meta.discovered_inputs.as_ref(),
-            work_node.payload.as_ref().is_some_and(WorkPayload::evaluates_lua),
-        ) {
-            let restored: std::collections::BTreeSet<&str> =
-                outcome.restored_outputs.iter().map(|s| s.as_str()).collect();
-            // COOK-278: a fetch hit must be byte-identical to a fresh build.
-            // On a warm revert the PREVIOUS build's concrete outputs are still
-            // on disk (content-dependent filenames — stale Next.js chunks);
-            // sweep every previously-recorded output the restore didn't
-            // rewrite, then reconcile `dir/` subtrees to exactly the restored
-            // set (CS-0119 parity with the plain-hit path).
-            if let Some(prior) = entry {
-                cook_cache::remove_stale_outputs(
-                    &work_node.working_dir,
-                    prior.outputs.iter().map(|rec| &*rec.path),
-                    &restored,
-                );
-            }
-            let kept: std::collections::BTreeSet<String> =
-                outcome.restored_outputs.iter().cloned().collect();
-            for out in &meta.output_paths {
-                if let Some(root) = out.strip_suffix('/') {
-                    cook_cache::reconcile_dir_output(&work_node.working_dir, root, &kept);
+                if let Some(entry) = restored_step_entry(
+                    work_node,
+                    &resolved_inputs,
+                    &outcome.discovered_paths,
+                    &outcome.module_paths,
+                    &outcome.restored_outputs,
+                    outcome.observation,
+                    seal_contrib,
+                ) {
+                    cm.update_step(&meta.recipe_name, &meta.cache_key, entry);
                 }
+                CacheDecision::Hit { shared }
+            } else if meta.sharing.is_pinned() {
+                // Fetch-only unit absent from BOTH the local index and the shared
+                // store: a hard error. The caller MUST NOT dispatch it.
+                CacheDecision::PinnedColdMiss
+            } else {
+                CacheDecision::Miss(cause)
             }
-            // COOK-269: a cold fetch restores the outputs but previously
-            // recorded nothing locally, so §17.7's prior-output snapshot came
-            // up empty after a fresh clone / lost `.cook` — an output orphaned
-            // by a later shrink was never swept. Record the StepEntry a fresh
-            // execution would have written, hashed from the bytes on disk.
-            // COOK-278: the entry is FAT — declared + discovered inputs, and
-            // the RESTORED output list (not the stale pre-fetch one) — so the
-            // next unchanged run is a plain local skip instead of a perpetual
-            // InputSetChanged → refetch round-trip. Complete-or-skip: a path
-            // that cannot be recorded skips recording entirely rather than
-            // persisting a partial list whose artifact indices would misalign.
-            let file_record = |p: &str| {
-                cook_cache::record_file(p, &work_node.working_dir)
-            };
-            // Restored outputs can include empty-dir records (COOK-180);
-            // record those with the same hash-0 convention publish uses.
-            let output_record = |p: &str| {
-                let abs = work_node.working_dir.join(p);
-                if abs.is_dir() {
-                    Some(cook_cache::FileRecord {
-                        identity: None,
-                        path: p.into(),
-                        mtime: cook_cache::stat_mtime(&abs).unwrap_or(0),
-                        hash: 0,
-                    })
-                } else {
-                    file_record(p)
-                }
-            };
-            // The RESOLVED declaration (§17.1.1.2) — the same list this
-            // unit was judged against a few lines above, and the one a fresh
-            // execution would have recorded. A pattern entry names no file, so
-            // recording the declared strings here would fail the whole record.
-            let inputs: Option<Vec<_>> = resolved_inputs
-                .iter()
-                .map(|p| file_record(p))
-                .chain(outcome.discovered_paths.iter().map(|p| file_record(p)))
-                .collect();
-            // CS-0204: the module set whose content composed the key that just
-            // hit. Recorded into its own field so the next local check judges
-            // it as module source, and so a fetch hit leaves the index in the
-            // state a fresh execution would have.
-            let module_inputs: Option<Vec<_>> =
-                outcome.module_paths.iter().map(|p| file_record(p)).collect();
-            let outputs: Option<Vec<_>> = outcome
-                .restored_outputs
-                .iter()
-                .map(|p| output_record(p))
-                .collect();
-            if let (Some(inputs), Some(outputs), Some(module_inputs)) =
-                (inputs, outputs, module_inputs)
-            {
-                cm.update_step(
-                    &meta.recipe_name,
-                    &meta.cache_key,
-                    cook_cache::StepEntry {
-                        inputs,
-                        outputs,
-                        command_hash: meta.command_hash,
-                        env_contribution: meta.env_contribution,
-                        seal_contribution: seal_contrib,
-                        module_inputs,
-                        observed: outcome.observation,
-                    },
-                );
-            }
-            CacheDecision::Hit
-        } else if meta.sharing.is_pinned() {
-            // Fetch-only unit absent from BOTH the local index and the shared
-            // store: a hard error. The caller MUST NOT dispatch it.
-            CacheDecision::PinnedColdMiss
-        } else {
-            CacheDecision::Miss(cause)
-        }
+        })
     }
 
     // ----- helper: the dispatch tail — NodeStarted, parent-dir guard, submit -----
@@ -1385,6 +1397,528 @@ pub fn execute_dag(
         1
     }
 
+
+    /// The cache keys one `batch_query` reported absent, answered `None` without
+    /// a request; everything else is forwarded.
+    struct KnownAbsent {
+        inner: Arc<dyn cook_cache::CacheBackend>,
+        artifacts: std::collections::BTreeSet<cook_cache::CloudKey>,
+        manifests: std::collections::BTreeSet<cook_cache::CloudKey>,
+    }
+
+    impl cook_cache::CacheBackend for KnownAbsent {
+        fn batch_query(&self, keys: &[cook_cache::CloudKey]) -> cook_cache::BackendResult<std::collections::BTreeSet<cook_cache::CloudKey>> {
+            self.inner.batch_query(keys)
+        }
+        fn get(&self, key: &cook_cache::CloudKey) -> cook_cache::BackendResult<Option<Box<dyn std::io::Read + Send>>> {
+            if self.artifacts.contains(key) { return Ok(None); }
+            self.inner.get(key)
+        }
+        fn get_with_meta(
+            &self,
+            key: &cook_cache::CloudKey,
+        ) -> cook_cache::BackendResult<Option<(Box<dyn std::io::Read + Send>, ArtifactMeta)>> {
+            if self.artifacts.contains(key) { return Ok(None); }
+            self.inner.get_with_meta(key)
+        }
+        fn put(
+            &self,
+            key: &cook_cache::CloudKey,
+            reader: &mut dyn std::io::Read,
+            meta: &mut ArtifactMeta,
+        ) -> cook_cache::BackendResult<()> {
+            self.inner.put(key, reader, meta)
+        }
+        fn delete(&self, key: &cook_cache::CloudKey) -> cook_cache::BackendResult<()> {
+            self.inner.delete(key)
+        }
+        fn health(&self) -> cook_cache::BackendResult<()> {
+            self.inner.health()
+        }
+        fn put_manifest(&self, key: &cook_cache::CloudKey, manifest: &DeterminantManifest) -> cook_cache::BackendResult<()> {
+            self.inner.put_manifest(key, manifest)
+        }
+        fn get_manifest(&self, key: &cook_cache::CloudKey) -> cook_cache::BackendResult<Option<DeterminantManifest>> {
+            if self.manifests.contains(key) { return Ok(None); }
+            self.inner.get_manifest(key)
+        }
+    }
+
+    /// One `batch_query` over the artifact keys of every eligible unit whose
+    /// cold fetch is a plain fixed-output lookup ([`cook_cache::cold_probe`]
+    /// decides which and which keys), so a miss costs one request for the
+    /// whole level instead of a manifest and an artifact probe each. `None`
+    /// (use `cache_ctx` as is) when fewer than two units qualify or the query
+    /// fails; a unit the probe does not recognise is simply absent from it and
+    /// takes the ordinary path. A manifest is skipped when artifact 0 is
+    /// absent: see `cold_probe` for why that is exact.
+    fn known_absent_context(
+        dag: &Dag<WorkNode>,
+        eligible: &[usize],
+        cache_managers: &BTreeMap<String, Arc<ThreadSafeCacheManager>>,
+        cache_ctx: &CacheContext,
+        probe_store: &cook_probe::store::ProbeValueStore,
+    ) -> Option<CacheContext> {
+        let mut units: Vec<cook_cache::ColdProbe> = Vec::new();
+        for &id in eligible {
+            let wn = dag.node(id).payload();
+            let (Some(meta), Some(cm)) = (wn.cache_meta.as_ref(), cache_managers.get(&wn.recipe_name)) else {
+                continue;
+            };
+            if meta.sharing.is_local()
+                || cook_contracts::cache::record::cacheability(Some(meta)) != cook_contracts::cache::record::Cacheability::Artifacts
+            {
+                continue;
+            }
+            // A unit with a local entry is likely a local hit: its inputs are
+            // not hashed here.
+            if local_step(cm, meta).entry.is_some() {
+                continue;
+            }
+            // shortcut: a locally-cold unit's inputs are hashed here and again
+            // in `check_node_cache` (a walkable unit the walk does not serve,
+            // a third time in the walk); upgrade by carrying the hashes to the
+            // check if hashing shows in profiles.
+            let Some(inputs) = unit_inputs(wn, meta, probe_store, |_| None) else { continue };
+            let probe = with_restore_ctx(meta, cache_ctx, None, |ctx, declared| {
+                cook_cache::cold_probe(
+                    ctx,
+                    meta.command_hash,
+                    meta.env_contribution,
+                    inputs.seal,
+                    &inputs.hashes,
+                    declared,
+                    meta.discovered_inputs.as_ref(),
+                    wn.payload.as_ref().is_some_and(WorkPayload::evaluates_lua),
+                )
+            });
+            units.extend(probe);
+        }
+        if units.len() < 2 {
+            return None;
+        }
+        let asked: Vec<[u8; 32]> = units.iter().flat_map(|u| u.artifact_keys.iter().copied()).collect();
+        let present = match cache_ctx.backend.batch_query(&asked) {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::warn!("shared cache presence query failed, checking units one by one: {e}");
+                return None;
+            }
+        };
+        let artifacts: std::collections::BTreeSet<_> = asked.iter().filter(|k| !present.contains(*k)).copied().collect();
+        let manifests = units
+            .iter()
+            .filter(|u| artifacts.contains(&u.artifact_keys[0]))
+            .map(|u| u.cloud_key)
+            .collect();
+        Some(with_known_absent(cache_ctx, artifacts, manifests))
+    }
+
+    /// `cache_ctx` with these keys answered absent without a request.
+    fn with_known_absent(
+        cache_ctx: &CacheContext,
+        artifacts: std::collections::BTreeSet<cook_cache::CloudKey>,
+        manifests: std::collections::BTreeSet<cook_cache::CloudKey>,
+    ) -> CacheContext {
+        CacheContext {
+            backend: Arc::new(KnownAbsent { inner: cache_ctx.backend.clone(), artifacts, manifests }),
+            ..cache_ctx.clone()
+        }
+    }
+
+    /// What a lookup of a unit by its shared key starts from: the resolved
+    /// declared inputs, their sorted content hashes and the seal contribution.
+    struct UnitInputs {
+        resolved: Vec<String>,
+        hashes: Vec<u64>,
+        seal: u64,
+    }
+
+    /// The unit's [`UnitInputs`]; `predicted` may supply a path's hash (an
+    /// upstream output not on disk yet). `None` when a declared input is
+    /// missing on disk and unpredicted.
+    fn unit_inputs(
+        wn: &WorkNode,
+        meta: &cook_contracts::CacheMeta,
+        probe_store: &cook_probe::store::ProbeValueStore,
+        predicted: impl Fn(&str) -> Option<u64>,
+    ) -> Option<UnitInputs> {
+        let resolved = cook_cache::resolve_declared_inputs(&meta.inputs, &meta.consumes, &wn.working_dir);
+        let refs: Vec<&str> = resolved.iter().map(String::as_str).collect();
+        let hashes = cook_cache::hash_input_paths_with(&refs, &wn.working_dir, predicted)?;
+        let seal = crate::seal::seal_contribution(&meta.seal_keys, &probe_store.for_recipe(&wn.recipe_name));
+        Some(UnitInputs { resolved, hashes, seal })
+    }
+
+    /// Whether `process_ready` sends this node to the generic cache check
+    /// (the `Some(payload)` arm) rather than an arm of its own. `decide_ready`
+    /// decides exactly these nodes; the drift tripwire at the end of
+    /// `execute_dag` catches this and that match disagreeing.
+    fn reaches_generic_cache_check(work_node: &WorkNode) -> bool {
+        !work_node.is_test()
+            && !matches!(
+                work_node.payload,
+                None | Some(WorkPayload::Interactive { .. })
+                    | Some(WorkPayload::LuaChunk { is_chore: true, .. })
+                    | Some(WorkPayload::Probe { .. })
+            )
+    }
+
+    /// The nodes of `ids` that `process_ready` would send to the generic cache
+    /// check: [`reaches_generic_cache_check`], minus cancelled nodes.
+    fn decidable(dag: &Dag<WorkNode>, ids: &[usize], cancelled: &[bool]) -> Vec<usize> {
+        ids.iter()
+            .copied()
+            .filter(|&id| !cancelled[id] && reaches_generic_cache_check(dag.node(id).payload()))
+            .collect()
+    }
+
+    /// Runs `f` over `items` on up to `MAX_IN_FLIGHT` scoped threads, each
+    /// holding one request-gate permit per item (lookups, the warm walk's
+    /// manifest reads and its restore burst share the publish's request bound
+    /// and its idle connections). Results are in item order.
+    fn par_gated<T: Sync, R: Send>(items: &[T], published: &Published, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out = std::sync::Mutex::new((0..items.len()).map(|_| None).collect::<Vec<Option<R>>>());
+        std::thread::scope(|s| {
+            for _ in 0..cook_cache::cloud_backend::MAX_IN_FLIGHT.min(items.len()) {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    let _permit = published.gate.enter();
+                    let r = f(item);
+                    out.lock().unwrap()[i] = Some(r);
+                });
+            }
+        });
+        out.into_inner().unwrap().into_iter().flatten().collect()
+    }
+
+    /// Decide the cache check of every eligible node in `ids` concurrently,
+    /// except those already in `decided`. Eligible is [`decidable`]; the rest
+    /// is decided serially by `process_ready` as before. The warm walk runs
+    /// first over the batch (and whatever it admits downstream); one
+    /// known-absent context for the batch serves the walk's first level and
+    /// the ordinary decision of the rest, which also skips the manifests the
+    /// walk found absent.
+    #[allow(clippy::too_many_arguments)]
+    fn decide_ready(
+        dag: &Dag<WorkNode>,
+        ids: &[usize],
+        cancelled: &[bool],
+        decided: &BTreeMap<usize, CacheDecision>,
+        cache_managers: &BTreeMap<String, Arc<ThreadSafeCacheManager>>,
+        cache_ctx: &CacheContext,
+        probe_store: &cook_probe::store::ProbeValueStore,
+        published: &Published,
+    ) -> BTreeMap<usize, CacheDecision> {
+        let eligible: Vec<usize> = decidable(dag, ids, cancelled)
+            .into_iter()
+            .filter(|id| !decided.contains_key(id))
+            .collect();
+        if eligible.is_empty() {
+            return BTreeMap::new();
+        }
+        let level0 = (eligible.len() >= 2)
+            .then(|| known_absent_context(dag, &eligible, cache_managers, cache_ctx, probe_store))
+            .flatten();
+        let level0_ctx = level0.as_ref().unwrap_or(cache_ctx);
+        let (mut out, absent_manifests) =
+            warm_walk(dag, &eligible, cancelled, decided, cache_managers, cache_ctx, level0_ctx, probe_store, published);
+        let own;
+        let ctx = if absent_manifests.is_empty() {
+            level0_ctx
+        } else {
+            own = with_known_absent(level0_ctx, Default::default(), absent_manifests);
+            &own
+        };
+        let rest: Vec<usize> = eligible.into_iter().filter(|id| !out.contains_key(id)).collect();
+        out.extend(par_gated(&rest, published, |&id| {
+            (id, check_node_cache(dag.node(id).payload(), cache_managers, ctx, probe_store, &published.gate))
+        }));
+        out
+    }
+
+    /// A unit a manifest hit found without its inputs' artifacts.
+    struct WalkedHit {
+        id: usize,
+        hit: cook_cache::ManifestHit,
+        /// The resolved declared inputs, their sorted content hashes and the
+        /// seal: the ones that composed `hit`'s key.
+        inputs: UnitInputs,
+    }
+
+    /// Whether the warm walk may look `id` up by manifest alone: it reaches the
+    /// generic cache check, is a shared producing unit whose key is fully known
+    /// once its dependencies are done or walked (no input patterns), and has no
+    /// local entry. Whether a manifest probe is one key (no discovered inputs, no
+    /// Lua evaluation) is [`cook_cache::manifest_hit`]'s to say, not repeated here.
+    /// The last rule keeps a locally-warm build out of the walk, which only exists
+    /// to avoid downloading upstream artifacts a fresh checkout lacks.
+    ///
+    /// A sealing unit depends on its sealed probes, so a caller that walks it
+    /// only once every dependency is completed or walked finds each sealed
+    /// value in the probe store; one absent from it (the wiring broke) refuses
+    /// the unit rather than folding an empty value into a key.
+    fn walkable(
+        dag: &Dag<WorkNode>,
+        id: usize,
+        cancelled: &[bool],
+        cache_managers: &BTreeMap<String, Arc<ThreadSafeCacheManager>>,
+        probe_store: &cook_probe::store::ProbeValueStore,
+    ) -> bool {
+        let wn = dag.node(id).payload();
+        if cancelled[id] || !reaches_generic_cache_check(wn) {
+            return false;
+        }
+        let (Some(meta), Some(cm)) = (wn.cache_meta.as_ref(), cache_managers.get(&wn.recipe_name)) else {
+            return false;
+        };
+        let probes = probe_store.for_recipe(&wn.recipe_name);
+        cook_contracts::cache::record::cacheability(Some(meta)) == cook_contracts::cache::record::Cacheability::Artifacts
+            && !meta.sharing.is_local()
+            && meta.seal_keys.iter().all(|k| probes.get(k).is_some())
+            && !meta.inputs.iter().any(|i| i.is_pattern())
+            && local_step(cm, meta).entry.is_none()
+    }
+
+    /// Calls `f` with the shared-store view of one unit: its namespace and
+    /// declared outputs, the arguments every lookup of it is keyed by. With a
+    /// gate, a restore fetches the unit's outputs at once under it.
+    fn with_restore_ctx<R>(
+        meta: &cook_contracts::CacheMeta,
+        cache_ctx: &CacheContext,
+        gate: Option<&RequestGate>,
+        f: impl FnOnce(&RestoreCtx, &[&str]) -> R,
+    ) -> R {
+        let namespace = recipe_namespace(&meta.project_id, &meta.cookfile_path, &meta.recipe_name);
+        let declared: Vec<&str> = meta.output_paths.iter().map(String::as_str).collect();
+        let ctx = RestoreCtx {
+            backend: cache_ctx.backend.as_ref(),
+            recipe_namespace: &namespace,
+            declared_outputs: &declared,
+            spread: gate.map(|g| g as &dyn cook_cache::Spread),
+        };
+        f(&ctx, &declared)
+    }
+
+    /// One manifest wave: every unit of `ids` looked up concurrently, keyed by
+    /// source on disk plus `predicted` (the recorded output hashes of earlier
+    /// levels' hits, which are not on disk yet). Returns the hits and the
+    /// manifest keys the store definitely does not hold.
+    fn walk_level(
+        dag: &Dag<WorkNode>,
+        ids: &[usize],
+        ctx: &CacheContext,
+        predicted: &std::collections::HashMap<std::path::PathBuf, u64>,
+        probe_store: &cook_probe::store::ProbeValueStore,
+        published: &Published,
+    ) -> (Vec<WalkedHit>, std::collections::BTreeSet<cook_cache::CloudKey>) {
+        let looked = par_gated(ids, published, |&id| {
+            let wn = dag.node(id).payload();
+            let meta = wn.cache_meta.as_ref()?;
+            let inputs = unit_inputs(wn, meta, probe_store, |p| predicted.get(&wn.working_dir.join(p)).copied())?;
+            let found = with_restore_ctx(meta, ctx, None, |rc, declared| {
+                cook_cache::manifest_hit(
+                    rc,
+                    meta.command_hash,
+                    meta.env_contribution,
+                    inputs.seal,
+                    &inputs.hashes,
+                    declared,
+                    meta.discovered_inputs.as_ref(),
+                    wn.payload.as_ref().is_some_and(WorkPayload::evaluates_lua),
+                )
+            });
+            Some((id, inputs, found))
+        });
+        let (mut hits, mut absent) = (Vec::new(), std::collections::BTreeSet::new());
+        for (id, inputs, found) in looked.into_iter().flatten() {
+            match found {
+                Ok(hit) => hits.push(WalkedHit { id, hit, inputs }),
+                Err(cook_cache::ManifestMiss::Absent(key)) => {
+                    absent.insert(key);
+                }
+                Err(cook_cache::ManifestMiss::Unusable) => {}
+            }
+        }
+        (hits, absent)
+    }
+
+    /// Decides as cache hits, from shared manifests alone, the units whose key
+    /// can be computed without downloading anything.
+    ///
+    /// A dependent's shared key folds the content hashes of its inputs, and a
+    /// manifest records its unit's output hashes, so a unit whose manifest hit
+    /// lets its dependents compute their keys before any artifact exists
+    /// locally. `first` is a ready batch (already filtered of `decided`); one
+    /// manifest wave per DAG level from it (concurrent within a level), each
+    /// level admitting the dependents whose dependencies are all hits of this
+    /// walk or already completed. Then every hit's artifacts download
+    /// concurrently and are verified against the recorded hashes (with
+    /// `skip_intermediates`, except the skipped hits below). Early cutoff holds:
+    /// keys still come from output content hashes.
+    ///
+    /// Nothing is trusted until verified. In walk order (topological) a hit is
+    /// accepted only if its restore verified, every dependency was accepted or
+    /// completed and the inputs now on disk hash to what composed its key;
+    /// accepting records its local entry. Anything else is left undecided with
+    /// its walked dependents, and the normal pass decides it as if the walk never
+    /// ran (files the burst wrote are overwritten; no store is touched).
+    ///
+    /// With `skip_intermediates` (COOK-651) a hit all of whose dependents are
+    /// hits of this walk is skipped: not downloaded, decided Hit, no local entry.
+    /// A hit with a skipped dependency is accepted on that dependency's recorded
+    /// output hashes, also without an entry. Any rejection drops every decision
+    /// no local record backs, and those after it that depend on one.
+    /// `level0` is the first level's known-absent context. Also returns the
+    /// manifest keys of the first level's units the store definitely lacks, so
+    /// the ordinary decision of those units need not read them again.
+    #[allow(clippy::too_many_arguments)]
+    fn warm_walk(
+        dag: &Dag<WorkNode>,
+        first: &[usize],
+        cancelled: &[bool],
+        decided: &BTreeMap<usize, CacheDecision>,
+        cache_managers: &BTreeMap<String, Arc<ThreadSafeCacheManager>>,
+        cache_ctx: &CacheContext,
+        level0: &CacheContext,
+        probe_store: &cook_probe::store::ProbeValueStore,
+        published: &Published,
+    ) -> (BTreeMap<usize, CacheDecision>, std::collections::BTreeSet<cook_cache::CloudKey>) {
+        let mut predicted = std::collections::HashMap::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut hit_ids = std::collections::BTreeSet::new();
+        let mut hits: Vec<WalkedHit> = Vec::new();
+        let mut level: Vec<usize> = first
+            .iter()
+            .copied()
+            .filter(|&id| walkable(dag, id, cancelled, cache_managers, probe_store))
+            .collect();
+        let mut ctx = level0;
+        let mut first_absent = None;
+        while !level.is_empty() {
+            seen.extend(level.iter().copied());
+            let (found, absent) = walk_level(dag, &level, ctx, &predicted, probe_store, published);
+            first_absent.get_or_insert(absent);
+            ctx = cache_ctx;
+            let mut next = std::collections::BTreeSet::new();
+            for w in &found {
+                let wd = &dag.node(w.id).payload().working_dir;
+                predicted.extend(w.hit.restore_list.iter().zip(&w.hit.output_hashes).map(|(p, h)| (wd.join(p), *h)));
+                hit_ids.insert(w.id);
+            }
+            for w in &found {
+                next.extend(dag.node(w.id).dependents().iter().copied().filter(|d| {
+                    !seen.contains(d)
+                        && !decided.contains_key(d)
+                        && dag.deps(*d).iter().all(|dep| hit_ids.contains(dep) || dag.is_completed(*dep))
+                        && walkable(dag, *d, cancelled, cache_managers, probe_store)
+                }));
+            }
+            hits.extend(found);
+            level = next.into_iter().collect();
+        }
+
+        // COOK-651: with the opt-in, a hit every dependent of which is also a hit
+        // of this walk is an intermediate nothing reads from disk: its recorded
+        // output hashes stand in for its bytes.
+        let skipped: std::collections::BTreeSet<usize> = hits
+            .iter()
+            .map(|w| w.id)
+            .filter(|&id| {
+                let users = dag.node(id).dependents();
+                cache_ctx.skip_intermediates && !users.is_empty() && users.iter().all(|u| hit_ids.contains(u))
+            })
+            .collect();
+
+        let restored = par_gated(&hits, published, |w| {
+            let wn = dag.node(w.id).payload();
+            skipped.contains(&w.id)
+                || wn.cache_meta.as_ref().is_some_and(|meta| {
+                    with_restore_ctx(meta, cache_ctx, Some(&published.gate), |rc, _| {
+                        cook_cache::restore_manifest_hit(rc, &w.hit, &wn.working_dir)
+                    })
+                })
+        });
+
+        let mut accepted = std::collections::BTreeSet::new();
+        // Accepted without a local entry (a skipped unit, or one whose inputs
+        // were not all on disk): backed only by the walk's own predictions.
+        let mut unbacked = std::collections::BTreeSet::new();
+        let mut order = Vec::new();
+        let mut rejected = false;
+        let mut decided = BTreeMap::new();
+        for (w, restored) in hits.iter().zip(restored) {
+            let wn = dag.node(w.id).payload();
+            let (Some(meta), Some(cm)) = (wn.cache_meta.as_ref(), cache_managers.get(&wn.recipe_name)) else {
+                rejected = true;
+                continue;
+            };
+            if !restored || !dag.deps(w.id).iter().all(|d| accepted.contains(d) || dag.is_completed(*d)) {
+                rejected = true;
+                continue;
+            }
+            let shared = w.hit.observation.is_some();
+            if skipped.contains(&w.id) {
+                // Its record came from the store: never a backfill candidate.
+                accepted.insert(w.id);
+                unbacked.insert(w.id);
+                order.push(w.id);
+                decided.insert(w.id, CacheDecision::Hit { shared: true });
+                continue;
+            }
+            if dag.deps(w.id).iter().any(|d| skipped.contains(d)) {
+                // The skipped dependencies' outputs are not on disk: their recorded
+                // hashes win (`predicted`; an accepted dependency's bytes were
+                // verified against the same hash), the rest must hash on disk.
+                let refs: Vec<&str> = w.inputs.resolved.iter().map(String::as_str).collect();
+                let now = cook_cache::hash_input_paths_with(&refs, &wn.working_dir, |p| {
+                    predicted.get(&wn.working_dir.join(p)).copied()
+                });
+                if now.as_ref() != Some(&w.inputs.hashes) {
+                    rejected = true;
+                    continue;
+                }
+                accepted.insert(w.id);
+                unbacked.insert(w.id);
+                order.push(w.id);
+                decided.insert(w.id, CacheDecision::Hit { shared });
+                continue;
+            }
+            let Some(entry) =
+                restored_step_entry(wn, &w.inputs.resolved, &[], &[], &w.hit.restore_list, w.hit.observation.clone(), w.inputs.seal)
+            else {
+                rejected = true;
+                continue;
+            };
+            // The disk and the prediction must agree on what composed the key.
+            let mut on_disk: Vec<u64> = entry.inputs.iter().map(|r| r.hash).collect();
+            on_disk.sort();
+            if on_disk != w.inputs.hashes {
+                rejected = true;
+                continue;
+            }
+            cm.update_step(&meta.recipe_name, &meta.cache_key, entry);
+            accepted.insert(w.id);
+            order.push(w.id);
+            decided.insert(w.id, CacheDecision::Hit { shared });
+        }
+        if rejected && !unbacked.is_empty() {
+            // Decisions with no local record do not stand, nor do later ones that
+            // depend on them (their own entries stay); the normal pass restores
+            // or rebuilds those.
+            let mut dropped = unbacked;
+            for id in order {
+                if dag.deps(id).iter().any(|d| dropped.contains(d)) {
+                    dropped.insert(id);
+                }
+            }
+            decided.retain(|id, _| !dropped.contains(id));
+        }
+        (decided, first_absent.unwrap_or_default())
+    }
+
     // ----- helper: process a newly-ready node -----
     // Returns how many work items were submitted to the pool.
     #[allow(clippy::too_many_arguments)]
@@ -1409,8 +1943,12 @@ pub fn execute_dag(
         published: &Published,
         // Nodes that hit the cache this run and may need publishing.
         backfill: &mut Vec<usize>,
+        // Cache decisions already taken for this batch by `decide_ready`.
+        decided: &mut BTreeMap<usize, CacheDecision>,
     ) -> usize {
         if cancelled[id] {
+            // A walked decision outlives the batch that took it.
+            decided.remove(&id);
             *finished += 1;
             return 0;
         }
@@ -1439,6 +1977,10 @@ pub fn execute_dag(
                 *finished += 1;
                 let newly_ready = dag.complete(id);
                 let mut submitted = 0;
+                let more = decide_ready(
+                    dag, &newly_ready, cancelled, decided, cache_managers, cache_ctx, &pool.probe_value_store(), published,
+                );
+                decided.extend(more);
                 for nid in newly_ready {
                     submitted += process_ready(
                         dag,
@@ -1458,6 +2000,7 @@ pub fn execute_dag(
                         probe_units_by_node,
                         published,
                         backfill,
+                        decided,
                     );
                 }
                 submitted
@@ -1521,11 +2064,14 @@ pub fn execute_dag(
                             cache_managers,
                             cache_ctx,
                             &pool.probe_value_store(),
+                            &published.gate,
                         )
                     };
                     let (served, cause) = match decision {
-                        CacheDecision::Hit => {
-                        note_backfill(backfill, id, work_node, cache_ctx);
+                        CacheDecision::Hit { shared } => {
+                        if !shared {
+                            note_backfill(backfill, id, work_node, cache_ctx);
+                        }
                         (true, None)
                     }
                         // An observing unit is never served from the shared
@@ -1726,6 +2272,7 @@ pub fn execute_dag(
                                     probe_units_by_node,
                                     published,
                                     backfill,
+                                    decided,
                                 );
                             }
                             return submitted;
@@ -1881,6 +2428,7 @@ pub fn execute_dag(
                                         probe_units_by_node,
                                         published,
                                         backfill,
+                                        decided,
                                     );
                                 }
                                 return submitted;
@@ -1978,14 +2526,13 @@ pub fn execute_dag(
             Some(payload) => {
                 // Check cache before executing.
                 // COOK-162: `pinned` cold-miss aborts the node like a failed step.
-                let miss_cause = match check_node_cache(
-                    work_node,
-                    cache_managers,
-                    cache_ctx,
-                    &pool.probe_value_store(),
-                ) {
-                    CacheDecision::Hit => {
-                        note_backfill(backfill, id, work_node, cache_ctx);
+                let miss_cause = match decided.remove(&id).unwrap_or_else(|| {
+                    check_node_cache(work_node, cache_managers, cache_ctx, &pool.probe_value_store(), &published.gate)
+                }) {
+                    CacheDecision::Hit { shared } => {
+                        if !shared {
+                            note_backfill(backfill, id, work_node, cache_ctx);
+                        }
                         ensure_recipe_started(trackers, &work_node.recipe_name, event_tx);
                         if cache_ctx.replay_logs {
                             if let (Some(meta), Some(cm)) = (
@@ -2050,6 +2597,10 @@ pub fn execute_dag(
                         *finished += 1;
                         let newly_ready = dag.complete(id);
                         let mut submitted = 0;
+                        let more = decide_ready(
+                            dag, &newly_ready, cancelled, decided, cache_managers, cache_ctx, &pool.probe_value_store(), published,
+                        );
+                        decided.extend(more);
                         for nid in newly_ready {
                             submitted += process_ready(
                                 dag,
@@ -2069,6 +2620,7 @@ pub fn execute_dag(
                                 probe_units_by_node,
                                 published,
                                 backfill,
+                                decided,
                             );
                         }
                         return submitted;
@@ -2121,9 +2673,14 @@ pub fn execute_dag(
     let mut interactive_queue: Vec<usize> = Vec::new();
     let mut backfill_ids: Vec<usize> = Vec::new();
     let mut finished: usize = 0;
+    // Results already drained from `rx` and published, not yet handled.
+    let mut drained: std::collections::VecDeque<cook_execute::WorkResult> = Default::default();
 
     // ----- Seed: initial ready nodes -----
     let initial = dag.initial_ready();
+    let mut decided = decide_ready(
+        &dag, &initial, &cancelled, &BTreeMap::new(), &cache_managers, &cache_ctx, &pool.probe_value_store(), published,
+    );
     for id in initial {
         pending += process_ready(
             &dag,
@@ -2143,6 +2700,7 @@ pub fn execute_dag(
             probe_units_by_node,
             published,
             &mut backfill_ids,
+            &mut decided,
         );
     }
 
@@ -2423,6 +2981,7 @@ pub fn execute_dag(
                             probe_units_by_node,
                             published,
                             &mut backfill_ids,
+                            &mut decided,
                         );
                     }
                 }
@@ -2687,6 +3246,7 @@ pub fn execute_dag(
                                 probe_units_by_node,
                                 published,
                                 &mut backfill_ids,
+                                &mut decided,
                             );
                         }
                     } else {
@@ -2731,7 +3291,40 @@ pub fn execute_dag(
         }
 
         // Wait for pool results.
-        let result = rx.recv().expect("worker channel closed unexpectedly");
+        if drained.is_empty() {
+            drained.push_back(rx.recv().expect("worker channel closed unexpectedly"));
+            while let Ok(r) = rx.try_recv() {
+                drained.push_back(r);
+            }
+            // Publish the whole batch concurrently before any result is handled:
+            // no unit's upload is in flight once its dependents are released.
+            let batch: Vec<&cook_execute::WorkResult> = drained
+                .iter()
+                .filter(|r| {
+                    let n = dag.node(r.id).payload();
+                    r.success && n.cache_meta.is_some() && cache_managers.contains_key(&n.recipe_name)
+                })
+                .collect();
+            for_each_bounded(&batch, |result| {
+                let work_node = dag.node(result.id).payload();
+                let (Some(meta), Some(cm)) = (&work_node.cache_meta, cache_managers.get(&work_node.recipe_name)) else {
+                    return;
+                };
+                publish_completion(
+                    work_node,
+                    cm,
+                    meta,
+                    &work_node.working_dir,
+                    result.duration,
+                    &result.output_lines,
+                    &pool.probe_value_store().for_recipe(&work_node.recipe_name),
+                    &cache_ctx,
+                    published,
+                    &result.module_inputs,
+                );
+            });
+        }
+        let result = drained.pop_front().expect("drained is non-empty");
         pending -= 1;
         finished += 1;
 
@@ -2802,26 +3395,6 @@ pub fn execute_dag(
                 },
             );
 
-            // Update cache entry if this node has cache metadata
-            // (C1: single-source publish path).
-            if let Some(meta) = &dag.node(result.id).payload().cache_meta {
-                if let Some(cm) = cache_managers.get(&dag.node(result.id).payload().recipe_name) {
-                    let working_dir = dag.node(result.id).payload().working_dir.clone();
-                    publish_completion(
-                        work_node,
-                        cm,
-                        meta,
-                        &working_dir,
-                        result.duration,
-                        &result.output_lines,
-                        &pool.probe_value_store().for_recipe(&work_node.recipe_name),
-                        &cache_ctx,
-                        published,
-                        &result.module_inputs,
-                    );
-                }
-            }
-
             finish_recipe_node(&mut recipe_trackers, &recipe_name, false, false, &event_tx);
 
             // CS-0191: a passing test's result is derived from the same
@@ -2888,6 +3461,10 @@ pub fn execute_dag(
             }
 
             let newly_ready = dag.complete(result.id);
+            let more = decide_ready(
+                &dag, &newly_ready, &cancelled, &decided, &cache_managers, &cache_ctx, &pool.probe_value_store(), published,
+            );
+            decided.extend(more);
             for id in newly_ready {
                 pending += process_ready(
                     &dag,
@@ -2907,6 +3484,7 @@ pub fn execute_dag(
                     probe_units_by_node,
                     published,
                     &mut backfill_ids,
+                    &mut decided,
                 );
             }
         } else {
@@ -3073,6 +3651,7 @@ pub fn execute_dag(
                         probe_units_by_node,
                         published,
                         &mut backfill_ids,
+                        &mut decided,
                     );
                 }
             } else {
@@ -3109,6 +3688,9 @@ pub fn execute_dag(
         }
     }
 
+    // A decision no node consumed means `reaches_generic_cache_check` and
+    // `process_ready`'s match disagree, and a check ran for a node it should not have.
+    debug_assert!(decided.is_empty(), "cache decisions never consumed, for nodes {:?}", decided.keys().collect::<Vec<_>>());
     let probe_store = pool.probe_value_store();
     pool.shutdown();
     // Flush cache updates to disk
@@ -3157,6 +3739,71 @@ pub struct Published {
     pub failed: std::sync::Arc<cook_cache::cache_ctx::FailedPuts>,
     /// Whether the run has already said a recipe cache would not save.
     pub flush_warned: std::sync::atomic::AtomicBool,
+    /// Caps the shared-store requests of the whole run: publish (batch, in-unit and backfill) and
+    /// the cache lookups (the warm walk's manifest reads and restore burst, the parallel checks).
+    pub(crate) gate: RequestGate,
+}
+
+/// Counts requests in flight; `enter` blocks while `MAX_IN_FLIGHT` are running. Leaf jobs only,
+/// so a thread never holds a permit while waiting for another: a nested fan-out (one unit's
+/// restore, [`cook_cache::Spread`]) adds threads only for permits `try_enter` finds free.
+#[derive(Default)]
+pub(crate) struct RequestGate {
+    running: std::sync::Mutex<usize>,
+    freed: std::sync::Condvar,
+}
+
+struct Permit<'a>(&'a RequestGate);
+
+impl RequestGate {
+    fn enter(&self) -> Permit<'_> {
+        let mut n = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= cook_cache::cloud_backend::MAX_IN_FLIGHT {
+            n = self.freed.wait(n).unwrap_or_else(|e| e.into_inner());
+        }
+        *n += 1;
+        Permit(self)
+    }
+
+    fn try_enter(&self) -> Option<Permit<'_>> {
+        let mut n = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        (*n < cook_cache::cloud_backend::MAX_IN_FLIGHT).then(|| {
+            *n += 1;
+            Permit(self)
+        })
+    }
+}
+
+/// The calling thread works under whatever permit it already holds (none on the serial
+/// path, as before); each helper runs under a permit taken without waiting.
+impl cook_cache::Spread for RequestGate {
+    fn spread(&self, n: usize, job: &(dyn Fn(usize) + Sync)) {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = &|| loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            job(i);
+        };
+        std::thread::scope(|s| {
+            for _ in 1..n {
+                let Some(permit) = self.try_enter() else { break };
+                s.spawn(move || {
+                    let _permit = permit;
+                    work();
+                });
+            }
+            work();
+        });
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.running.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        self.0.freed.notify_one();
+    }
 }
 
 /// Single-source completion, shared by both completion sites (the restored /
@@ -3411,6 +4058,7 @@ fn backfill_shared(
             return;
         }
     };
+    let mut ready = Vec::new();
     for (node, meta, entry, seal, key, probes) in found {
         if present.contains(&key) {
             continue;
@@ -3444,8 +4092,30 @@ fn backfill_shared(
         }
         let observed = entry.observed.as_ref().expect("filtered above");
         let log = cook_contracts::cache::observation::OutputLog::new(vec![], observed.log_bytes());
-        upload_completion(node, meta, &entry, &log, wd, seal, &judged, &outputs, &empty_dirs, &probes, cache_ctx, published);
+        ready.push((node, meta, entry, log, seal, judged, outputs, empty_dirs, probes));
     }
+    for_each_bounded(&ready, |(node, meta, entry, log, seal, judged, outputs, empty_dirs, probes)| {
+        upload_completion(node, meta, entry, log, &node.working_dir, *seal, judged, outputs, empty_dirs, probes, cache_ctx, published);
+    });
+}
+
+/// Runs `f` over `items` on at most `MAX_IN_FLIGHT` threads and returns when all are done.
+/// Nested uses multiply threads, not requests: those are capped by `Published::gate`.
+fn for_each_bounded<T: Sync>(items: &[T], f: impl Fn(&T) + Sync) {
+    if items.len() <= 1 {
+        items.iter().for_each(f);
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..items.len().min(cook_cache::cloud_backend::MAX_IN_FLIGHT) {
+            s.spawn(|| {
+                while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    f(item);
+                }
+            });
+        }
+    });
 }
 
 /// The empty directories under a unit's `dir/` outputs, sorted and deduped.
@@ -3540,9 +4210,8 @@ fn replayed_log(
 /// records, observation). Gated by the unit's sharing and the run's publish
 /// mode; a no-op when either forbids it.
 ///
-/// The first failed put ends the upload: the store is unreachable or refusing,
-/// so later puts would only repeat it, and nothing is published past the
-/// failure, the observation (the backfill's presence key) included. The first
+/// A unit's artifact puts all run; if any fails, nothing is published past them:
+/// not the observation (the backfill's presence key) nor the manifest. The first
 /// failed unit of a run is named in full; the rest are counted for the summary
 /// `execute_dag` prints at the end.
 #[allow(clippy::too_many_arguments)]
@@ -3570,16 +4239,23 @@ fn upload_completion(
         let cloud_k = entry_cloud_key(meta, entry, seal_contrib);
         let recipe_namespace =
             recipe_namespace(&meta.project_id, &meta.cookfile_path, &meta.recipe_name);
+        let recipe_namespace = &recipe_namespace;
         let observation_bytes = output_log.encode();
         // Coarse zero / non-zero gate for the end-of-run CAS budget check: this
         // unit is about to write at least a determinant manifest to the store.
         published.count.fetch_add(1, Ordering::Relaxed);
+
+        // The data artifacts go up concurrently (bounded); the observation and the
+        // manifest follow only once every one of them has landed. Each job returns
+        // its own error text; the first by position wins.
+        let mut jobs: Vec<Box<dyn Fn() -> Result<(), String> + Send + Sync + '_>> = Vec::new();
 
         // Upload one artifact per declared output (2026-05-02 addendum spec §5.1).
         // Each artifact is keyed by artifact_key(cloud_key, idx, path) so a future
         // cache hit can restore them all independently.
         // CS-0085: iterate the resolved (glob-expanded) list.
         for (out_idx, output_path) in resolved_output_paths.iter().enumerate() {
+            jobs.push(Box::new(move || {
             let abs_output = working_dir.join(output_path);
             // COOK-180: classify each output via symlink_metadata (does NOT follow
             // links) so per-file fidelity round-trips: a regular file stores its real
@@ -3588,7 +4264,7 @@ fn upload_completion(
             // `kind`, so the empty body for symlink/dir kinds is intentional.
             let lstat = match std::fs::symlink_metadata(&abs_output) {
                 Ok(m) => m,
-                Err(_) => continue,
+                Err(_) => return Ok(()),
             };
             let ft = lstat.file_type();
             #[cfg(unix)]
@@ -3608,14 +4284,14 @@ fn upload_completion(
                         Some(artifact_kind::SYMLINK.to_string()),
                         Some(t),
                     ),
-                    None => continue,
+                    None => return Ok(()),
                 }
             } else if ft.is_dir() {
                 (Box::new(std::io::empty()), Some(artifact_kind::DIR.to_string()), None)
             } else {
                 match std::fs::File::open(&abs_output) {
                     Ok(f) => (Box::new(f), None, None),
-                    Err(_) => continue,
+                    Err(_) => return Ok(()),
                 }
             };
             let artifact_k = artifact_key(&cloud_k, out_idx as u32, output_path);
@@ -3639,6 +4315,8 @@ fn upload_completion(
             if let Err(e) = cache_ctx.backend.put(&artifact_k, &mut *body, &mut artifact_meta) {
                 return Err(format!("output {output_path}: {e}"));
             }
+            Ok(())
+            }));
         }
 
         // Upload the depfile as an implicit artifact at index outputs.len() so a
@@ -3648,6 +4326,7 @@ fn upload_completion(
         if let Some(di) = &meta.discovered_inputs {
             let depfile_idx = resolved_output_paths.len() as u32;
             let abs_depfile = working_dir.join(&di.from);
+            jobs.push(Box::new(move || {
             match std::fs::read(&abs_depfile) {
                 Ok(bytes) => {
                     let artifact_k = artifact_key(&cloud_k, depfile_idx, &di.from);
@@ -3684,6 +4363,8 @@ fn upload_completion(
                     );
                 }
             }
+            Ok(())
+            }));
 
             // COOK-177: publish the discovered-input PATH LIST under a DECLARED-inputs-only
             // key so a cold consumer can recover the full key without having a depfile.
@@ -3706,6 +4387,7 @@ fn upload_completion(
                 )
                 .unwrap_or_default();
                 let json = serde_json::to_vec(&discovered_paths).unwrap_or_default();
+                jobs.push(Box::new(move || {
                 let manifest_k = artifact_key(
                     &declared_key,
                     cook_cache::DISCOVERED_INPUTS_MANIFEST_INDEX,
@@ -3737,6 +4419,8 @@ fn upload_completion(
                 ) {
                     return Err(format!("discovered-inputs manifest: {e}"));
                 }
+                Ok(())
+                }));
 
                 // COOK-278: additionally maintain the multi-set manifest under
                 // its own reserved key. The single-set artifact above is
@@ -3745,12 +4429,14 @@ fn upload_completion(
                 // accumulates every distinct set seen for the declared key
                 // (newest first, capped). The v1 artifact keeps being written
                 // so pre-COOK-278 binaries sharing the store lose nothing.
+                let discovered_paths = discovered_paths.clone();
+                jobs.push(Box::new(move || {
                 let mut sets = cook_cache::read_discovered_input_sets(
                     cache_ctx.backend.as_ref(),
                     &declared_key,
                 );
                 sets.retain(|s| *s != discovered_paths);
-                sets.insert(0, discovered_paths);
+                sets.insert(0, discovered_paths.clone());
                 sets.truncate(cook_cache::DISCOVERED_INPUT_SETS_CAP);
                 let sets_json = serde_json::to_vec(&sets).unwrap_or_default();
                 let sets_k = artifact_key(
@@ -3783,6 +4469,8 @@ fn upload_completion(
                 ) {
                     return Err(format!("discovered-input sets manifest: {e}"));
                 }
+                Ok(())
+                }));
             }
         }
 
@@ -3801,6 +4489,7 @@ fn upload_completion(
                 cook_cache::hash_input_paths(&declared_refs, working_dir)
             {
                 let declared_key = meta_cloud_key(meta, seal_contrib, &declared_hashes);
+                jobs.push(Box::new(move || {
                 let observed: Vec<String> = entry
                     .module_inputs
                     .iter()
@@ -3843,6 +4532,8 @@ fn upload_completion(
                 ) {
                     return Err(format!("module-inputs manifest: {e}"));
                 }
+                Ok(())
+                }));
             }
         }
 
@@ -3852,6 +4543,7 @@ fn upload_completion(
         let first_idx = entry.outputs.len() - empty_dir_paths.len();
         for (i, ed) in empty_dir_paths.iter().enumerate() {
             let next_idx = (first_idx + i) as u32;
+            jobs.push(Box::new(move || {
             let abs_ed = working_dir.join(ed);
             #[cfg(unix)]
             let mode = std::fs::symlink_metadata(&abs_ed)
@@ -3886,6 +4578,19 @@ fn upload_completion(
             ) {
                 return Err(format!("empty dir {ed}: {e}"));
             }
+            Ok(())
+            }));
+        }
+
+        let errors = std::sync::Mutex::new(Vec::new());
+        for_each_bounded(&jobs.iter().enumerate().collect::<Vec<_>>(), |(i, job)| {
+            let _permit = published.gate.enter();
+            if let Err(e) = job() {
+                errors.lock().unwrap().push((*i, e));
+            }
+        });
+        if let Some((_, e)) = errors.into_inner().unwrap().into_iter().min_by_key(|(i, _)| *i) {
+            return Err(e);
         }
 
         // Last of the artifacts: the backfill uses this one as its presence key, so it
@@ -3911,6 +4616,7 @@ fn upload_completion(
             mode: ArtifactMeta::default_mode(),
             target: None,
         };
+        let permit = published.gate.enter();
         if let Err(e) = cook_cache::backend::put_bytes(
             cache_ctx.backend.as_ref(),
             &observation_k,
@@ -3920,18 +4626,20 @@ fn upload_completion(
             // A refused stream must not be paired with this run's scalars: keep both from one run.
             return Err(format!("observation: {e}"));
         }
+        drop(permit);
 
         // COOK-166: persist the producer determinant manifest alongside the shared
         // artifacts, keyed by the unit's cloud_key K. `local` units skip this
         // (the early return above).
         let mut manifest = build_determinant_manifest(
             CACHE_VERSION,
-            &recipe_namespace,
+            recipe_namespace,
             &cloud_k,
             meta.command_hash,
             meta.env_contribution,
             seal_contrib,
             &entry.inputs,
+            &entry.outputs,
             resolved_output_paths,
             empty_dir_paths,
             &meta.consulted_env,
@@ -3939,6 +4647,7 @@ fn upload_completion(
             probe_store,
         );
         manifest.observation = entry.observed.clone();
+        let _permit = published.gate.enter();
         if let Err(e) = cache_ctx.backend.as_ref().put_manifest(&cloud_k, &manifest) {
             return Err(format!("determinant manifest: {e}"));
         }
@@ -3963,6 +4672,7 @@ fn build_determinant_manifest(
     env_contribution: u64,
     seal_contribution: u64,
     inputs: &[cook_cache::FileRecord],
+    outputs: &[cook_cache::FileRecord],
     output_paths: &[String],
     empty_dir_outputs: &[String],
     consulted_env: &std::collections::BTreeMap<String, String>,
@@ -3982,6 +4692,7 @@ fn build_determinant_manifest(
         env_contribution,
         seal_contribution,
         inputs: inputs_map,
+        output_hashes: outputs.iter().map(|fr| (fr.path.to_string(), fr.hash)).collect(),
         output_paths: output_paths.to_vec(),
         empty_dir_outputs: empty_dir_outputs.to_vec(),
         consulted_env: consulted_env.clone(),

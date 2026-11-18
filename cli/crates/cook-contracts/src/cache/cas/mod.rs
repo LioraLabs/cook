@@ -205,6 +205,12 @@ pub struct DeterminantManifest {
     /// `CloudKeyInputs::sorted_input_content_hashes`.
     #[serde(with = "hex_u64_map")]
     pub inputs: BTreeMap<String, u64>,
+    /// Output workspace path → content hash (xxh3_64): the same digest a
+    /// dependent unit folds into its own key for that path. It lets a consumer
+    /// compose dependents' keys from manifests alone, before downloading any
+    /// artifact. Absent (`{}`) in JSON that omits it.
+    #[serde(with = "hex_u64_map", default)]
+    pub output_hashes: BTreeMap<String, u64>,
     /// Resolved (glob-expanded) declared output paths.
     pub output_paths: Vec<String>,
     /// COOK-278: empty directories recorded as trailing implicit outputs

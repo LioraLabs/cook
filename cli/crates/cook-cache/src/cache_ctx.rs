@@ -22,6 +22,13 @@ pub struct CacheContext {
     /// `[cloud] publish` (default true) AND `--no-publish` / `COOK_NO_PUBLISH`.
     pub publish_enabled: bool,
     pub replay_logs: bool,
+    /// COOK-651: the invocation leaves on disk only the outputs of units
+    /// nothing else in the run consumes; an intermediate the warm walk served
+    /// by manifest alone is not downloaded (and gets no local record, nor does
+    /// the final unit consuming it). "Requested" means nothing else in this
+    /// invocation consumes it: naming a recipe another named recipe consumes
+    /// does not keep its outputs. Default false (`--skip-intermediates`).
+    pub skip_intermediates: bool,
 }
 
 /// The one policy for puts the shared store refused or never received: one

@@ -62,6 +62,7 @@ fn manifest(idx: usize) -> DeterminantManifest {
         env_contribution: 0,
         seal_contribution: 0,
         inputs: Default::default(),
+        output_hashes: Default::default(),
         output_paths: vec![format!("out-{idx}"); 50],
         empty_dir_outputs: Vec::new(),
         consulted_env: Default::default(),

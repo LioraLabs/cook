@@ -1038,9 +1038,10 @@ fn shared_artifacts_present(
     // list for an all-literal depfile-less unit, else a miss).
     let declared: Vec<&str> = meta.output_paths.iter().map(String::as_str).collect();
     let depfile = meta.discovered_inputs.as_ref().map(|di| di.from.as_str());
-    let (probe_paths, _) = cook_cache::restore_list(cache_ctx.backend.as_ref(), &cloud_k, &declared, &declared, depfile)?;
+    let (probe_paths, recorded, _) =
+        cook_cache::restore_list(cache_ctx.backend.as_ref(), &cloud_k, &declared, &declared, depfile)?;
     let mut hashes = BTreeMap::new();
-    for (idx, path) in probe_paths.iter().enumerate() {
+    for ((idx, path), recorded) in probe_paths.iter().enumerate().zip(recorded) {
         let artifact_k = cook_cache::artifact_key(&cloud_k, idx as u32, path);
         match cache_ctx.backend.get_with_meta(&artifact_k) {
             Ok(Some((mut reader, meta))) => {
@@ -1050,6 +1051,12 @@ fn shared_artifacts_present(
                 // so this is exactly the hash a consumer would compute from the
                 // restored file.
                 let h = cook_cache::hash_reader(&mut reader)?;
+                // File bytes the manifest does not record are a miss for the fetch too.
+                use cook_contracts::cache::cas::artifact_kind::{DIR, SYMLINK};
+                let file = !matches!(meta.kind.as_deref(), Some(DIR | SYMLINK));
+                if file && recorded.is_some_and(|r| r != h) {
+                    return None;
+                }
                 hashes.insert(
                     path.clone(),
                     OutputHashes {

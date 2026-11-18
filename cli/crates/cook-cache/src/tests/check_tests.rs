@@ -1078,6 +1078,7 @@ mod shared_observation_tests {
             env_contribution: 2,
             seal_contribution: 3,
             inputs: Default::default(),
+            output_hashes: Default::default(),
             output_paths,
             empty_dir_outputs: Vec::new(),
             consulted_env: Default::default(),
@@ -1416,5 +1417,348 @@ fn restorable_refuses_absolute_and_escaping_paths_but_takes_unit_relative_ones()
     }
     for ok in ["dist/a.js", "./dist/a.js", "a.txt"] {
         assert!(crate::restorable(ok), "{ok}");
+    }
+}
+
+mod cold_probe_tests {
+    use super::FakeBackend;
+    use crate::cas_backend::{artifact_key, DeterminantManifest};
+    use crate::{cold_probe, restore_list, RestoreCtx};
+    use cook_contracts::DiscoveredInputs;
+
+    fn manifest(output_paths: Vec<String>) -> DeterminantManifest {
+        DeterminantManifest {
+            schema_version: crate::CACHE_VERSION,
+            recipe_namespace: "ns".into(),
+            key: "deadbeef".into(),
+            command_hash: 1,
+            env_contribution: 2,
+            seal_contribution: 3,
+            inputs: Default::default(),
+            output_hashes: Default::default(),
+            output_paths,
+            empty_dir_outputs: Vec::new(),
+            consulted_env: Default::default(),
+            sealed_probes: Default::default(),
+            observation: None,
+        }
+    }
+
+    /// A fixed unit's published manifest restores `(0, output_paths[0])` first,
+    /// which is the artifact the probe's first key names: absent artifact 0
+    /// means every candidate restore fails.
+    #[test]
+    fn the_probes_first_artifact_is_the_first_entry_of_a_published_restore_list() {
+        let b = FakeBackend::default();
+        let declared = ["a.o", "b.o"];
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+        let probe = cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).expect("fixed unit");
+        b.insert_manifest(probe.cloud_key, manifest(vec!["a.o".into(), "b.o".into()]));
+        let (list, _, _) = restore_list(&b, &probe.cloud_key, &declared, &declared, None).unwrap();
+        assert_eq!(artifact_key(&probe.cloud_key, 0, &list[0]), probe.artifact_keys[0]);
+        let from_list: Vec<_> = list.iter().enumerate().map(|(i, p)| artifact_key(&probe.cloud_key, i as u32, p)).collect();
+        assert_eq!(from_list, probe.artifact_keys);
+    }
+
+    #[test]
+    fn only_a_unit_fetched_by_one_key_with_a_fixed_list_is_probed() {
+        let b = FakeBackend::default();
+        let lit = ["a.o"];
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &lit, spread: None };
+        let di = DiscoveredInputs { from: "a.d".into(), format: "make".into() };
+        assert!(cold_probe(&ctx, 1, 2, 3, &[], &lit, None, false).is_some());
+        assert!(cold_probe(&ctx, 1, 2, 3, &[], &[], None, false).is_none());
+        assert!(cold_probe(&ctx, 1, 2, 3, &[], &lit, Some(&di), false).is_none());
+        assert!(cold_probe(&ctx, 1, 2, 3, &[], &lit, None, true).is_none());
+        let glob = ["*.o"];
+        let gctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &glob, spread: None };
+        assert!(cold_probe(&gctx, 1, 2, 3, &[], &["a.o"], None, false).is_none());
+    }
+}
+
+mod manifest_hit_tests {
+    use super::{fake_meta, FakeBackend};
+    use crate::cas_backend::{artifact_key, CacheBackend, CloudKey, DeterminantManifest};
+    use crate::{hash_input_paths_with, manifest_hit, restore_manifest_hit, ManifestHit, ManifestMiss, RestoreCtx};
+    use cook_contracts::DiscoveredInputs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts the two reads a warm walk must tell apart.
+    struct Counting {
+        inner: FakeBackend,
+        manifests: AtomicUsize,
+        artifacts: AtomicUsize,
+    }
+    impl CacheBackend for Counting {
+        fn batch_query(&self, k: &[CloudKey]) -> crate::backend::BackendResult<std::collections::BTreeSet<CloudKey>> {
+            self.inner.batch_query(k)
+        }
+        fn get(&self, k: &CloudKey) -> crate::backend::BackendResult<Option<Box<dyn std::io::Read + Send>>> {
+            self.artifacts.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(k)
+        }
+        fn get_with_meta(
+            &self,
+            k: &CloudKey,
+        ) -> crate::backend::BackendResult<Option<(Box<dyn std::io::Read + Send>, crate::backend::ArtifactMeta)>> {
+            self.artifacts.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_with_meta(k)
+        }
+        fn put(
+            &self,
+            k: &CloudKey,
+            r: &mut dyn std::io::Read,
+            m: &mut crate::backend::ArtifactMeta,
+        ) -> crate::backend::BackendResult<()> {
+            self.inner.put(k, r, m)
+        }
+        fn delete(&self, k: &CloudKey) -> crate::backend::BackendResult<()> {
+            self.inner.delete(k)
+        }
+        fn health(&self) -> crate::backend::BackendResult<()> {
+            self.inner.health()
+        }
+        fn put_manifest(&self, k: &CloudKey, m: &DeterminantManifest) -> crate::backend::BackendResult<()> {
+            self.inner.put_manifest(k, m)
+        }
+        fn get_manifest(&self, k: &CloudKey) -> crate::backend::BackendResult<Option<DeterminantManifest>> {
+            self.manifests.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_manifest(k)
+        }
+    }
+
+    fn counting() -> Counting {
+        Counting { inner: FakeBackend::default(), manifests: AtomicUsize::new(0), artifacts: AtomicUsize::new(0) }
+    }
+
+    fn manifest(paths: &[&str], hashes: &[(&str, u64)]) -> DeterminantManifest {
+        DeterminantManifest {
+            schema_version: crate::CACHE_VERSION,
+            recipe_namespace: "ns".into(),
+            key: "deadbeef".into(),
+            command_hash: 1,
+            env_contribution: 2,
+            seal_contribution: 3,
+            inputs: Default::default(),
+            output_hashes: hashes.iter().map(|(p, h)| (p.to_string(), *h)).collect(),
+            output_paths: paths.iter().map(|s| s.to_string()).collect(),
+            empty_dir_outputs: Vec::new(),
+            consulted_env: Default::default(),
+            sealed_probes: Default::default(),
+            observation: None,
+        }
+    }
+
+    fn xxh(b: &[u8]) -> u64 {
+        xxhash_rust::xxh3::xxh3_64(b)
+    }
+
+    fn hit(b: &Counting, declared: &[&str]) -> Result<ManifestHit, ManifestMiss> {
+        let ctx = RestoreCtx { backend: b, recipe_namespace: "ns", declared_outputs: declared, spread: None };
+        manifest_hit(&ctx, 1, 2, 3, &[9], declared, None, false)
+    }
+
+    /// Publishes `a.o`/`b.o` under the key `hit` will compute, with the given recorded hashes.
+    fn publish(b: &Counting, recorded: &[(&str, u64)]) {
+        let declared = ["a.o", "b.o"];
+        let ctx = RestoreCtx { backend: b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+        let key = crate::cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).unwrap().cloud_key;
+        for (i, (p, body)) in [("a.o", &b"AAA"[..]), ("b.o", &b"BB"[..])].into_iter().enumerate() {
+            b.inner.insert(artifact_key(&key, i as u32, p), body.to_vec(), fake_meta(None, 0o644, None, body));
+        }
+        b.inner.insert_manifest(key, manifest(&["a.o", "b.o"], recorded));
+    }
+
+    #[test]
+    fn a_hit_reads_one_manifest_and_no_artifact() {
+        let b = counting();
+        publish(&b, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"BB")), ("extra", 5)]);
+        let h = hit(&b, &["a.o", "b.o"]).ok().expect("hit");
+        assert_eq!(h.restore_list, ["a.o", "b.o"]);
+        assert_eq!(h.output_hashes, [xxh(b"AAA"), xxh(b"BB")]);
+        assert_eq!(b.manifests.load(Ordering::SeqCst), 1);
+        assert_eq!(b.artifacts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn no_hit_when_the_manifest_cannot_stand_in() {
+        let b = counting();
+        assert!(matches!(hit(&b, &["a.o", "b.o"]), Err(ManifestMiss::Absent(_))), "absent manifest");
+        publish(&b, &[("a.o", 1)]);
+        assert_eq!(hit(&b, &["a.o", "b.o"]).err(), Some(ManifestMiss::Unusable), "no hash for b.o");
+    }
+
+    #[test]
+    fn no_hit_for_a_forged_manifest_path() {
+        let b = counting();
+        let declared = ["a.o"];
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+        let key = crate::cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).unwrap().cloud_key;
+        b.inner.insert_manifest(key, manifest(&["a.o", ".git/hooks/pre-commit"], &[("a.o", 1), (".git/hooks/pre-commit", 2)]));
+        assert_eq!(hit(&b, &declared).err(), Some(ManifestMiss::Unusable));
+    }
+
+    #[test]
+    fn no_hit_for_units_probed_by_several_keys_or_a_pattern() {
+        let b = counting();
+        publish(&b, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"BB"))]);
+        let declared = ["a.o", "b.o"];
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+        let di = DiscoveredInputs { from: "a.d".into(), format: "make".into() };
+        assert!(manifest_hit(&ctx, 1, 2, 3, &[9], &declared, Some(&di), false).is_err());
+        assert!(manifest_hit(&ctx, 1, 2, 3, &[9], &declared, None, true).is_err());
+        let glob = ["*.o"];
+        let gctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &glob, spread: None };
+        assert!(manifest_hit(&gctx, 1, 2, 3, &[9], &["a.o"], None, false).is_err());
+        assert_eq!(b.manifests.load(Ordering::SeqCst), 0, "ineligible units never read");
+    }
+
+    #[test]
+    fn restore_manifest_hit_verifies_against_the_recorded_hashes() {
+        let wd = tempfile::tempdir().unwrap();
+        let b = counting();
+        publish(&b, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"BB"))]);
+        let declared = ["a.o", "b.o"];
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+        let h = hit(&b, &declared).ok().unwrap();
+        assert!(restore_manifest_hit(&ctx, &h, wd.path()));
+        assert_eq!(std::fs::read(wd.path().join("a.o")).unwrap(), b"AAA");
+
+        let wd2 = tempfile::tempdir().unwrap();
+        let bad = counting();
+        publish(&bad, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"not BB"))]);
+        let ctx = RestoreCtx { backend: &bad, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+        let h = hit(&bad, &declared).ok().unwrap();
+        assert!(!restore_manifest_hit(&ctx, &h, wd2.path()));
+        assert!(!wd2.path().join("b.o").exists(), "the mismatched bytes never reach the output path");
+    }
+
+    /// The ordinary fetch: the store rewrote `b.o`'s bytes and its sidecar
+    /// together, so only the manifest's recorded hash tells.
+    #[test]
+    fn fetch_by_key_refuses_bytes_the_manifest_does_not_record() {
+        let declared = ["a.o", "b.o"];
+        let fetch = |b: &Counting, wd: &std::path::Path| {
+            let ctx = RestoreCtx { backend: b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+            crate::fetch_by_key(&ctx, 1, 2, 3, &[9], &declared, wd, None, false)
+        };
+        let honest = counting();
+        publish(&honest, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"BB"))]);
+        let wd = tempfile::tempdir().unwrap();
+        assert!(fetch(&honest, wd.path()).is_some());
+
+        let tampered = counting();
+        publish(&tampered, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"not BB"))]);
+        let wd = tempfile::tempdir().unwrap();
+        assert!(fetch(&tampered, wd.path()).is_none());
+        assert!(!wd.path().join("b.o").exists(), "the tampered bytes never reach the output path");
+    }
+
+    /// A store cannot dodge the in-stream pin by changing an artifact's kind:
+    /// a link to another output, or an empty directory, where the manifest
+    /// records a file's hash is a miss.
+    #[test]
+    fn a_recorded_file_restored_as_a_link_or_a_directory_is_a_miss() {
+        let declared = ["a.o", "b.o"];
+        for (kind, target) in [("symlink", Some("a.o")), ("dir", None)] {
+            let b = counting();
+            publish(&b, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"BB"))]);
+            let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+            let key = crate::cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).unwrap().cloud_key;
+            let meta = fake_meta(Some(kind.into()), 0o755, target.map(String::from), b"");
+            b.inner.insert(artifact_key(&key, 1, "b.o"), Vec::new(), meta);
+            let wd = tempfile::tempdir().unwrap();
+            assert!(crate::fetch_by_key(&ctx, 1, 2, 3, &[9], &declared, wd.path(), None, false).is_none(), "{kind}");
+            assert!(std::fs::symlink_metadata(wd.path().join("b.o")).is_err(), "{kind} left at the output path");
+            let h = hit(&b, &declared).ok().unwrap();
+            let wd = tempfile::tempdir().unwrap();
+            assert!(!restore_manifest_hit(&ctx, &h, wd.path()), "{kind}");
+            assert!(std::fs::symlink_metadata(wd.path().join("b.o")).is_err(), "{kind} left at the output path");
+        }
+    }
+
+    /// A swapped link is checked even when another output already failed its
+    /// in-stream pin: the rebuild would otherwise write `b.o` through it into `a.o`.
+    #[test]
+    fn a_swapped_link_is_removed_when_another_output_also_mismatches() {
+        let declared = ["a.o", "b.o", "c.o"];
+        let b = counting();
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+        let key = crate::cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).unwrap().cloud_key;
+        let file = |body: &[u8]| fake_meta(None, 0o644, None, body);
+        b.inner.insert(artifact_key(&key, 0, "a.o"), b"AAA".to_vec(), file(b"AAA"));
+        b.inner.insert(artifact_key(&key, 1, "b.o"), Vec::new(), fake_meta(Some("symlink".into()), 0o755, Some("a.o".into()), b""));
+        b.inner.insert(artifact_key(&key, 2, "c.o"), b"rewritten".to_vec(), file(b"rewritten"));
+        b.inner.insert_manifest(key, manifest(&declared, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"BB")), ("c.o", xxh(b"CC"))]));
+        let not_a_link = |wd: &std::path::Path| !std::fs::symlink_metadata(wd.join("b.o")).is_ok_and(|m| m.file_type().is_symlink());
+
+        let wd = tempfile::tempdir().unwrap();
+        assert!(crate::fetch_by_key(&ctx, 1, 2, 3, &[9], &declared, wd.path(), None, false).is_none());
+        assert!(not_a_link(wd.path()), "fetch_by_key left b.o as a link");
+        let h = hit(&b, &declared).ok().unwrap();
+        let wd = tempfile::tempdir().unwrap();
+        assert!(!restore_manifest_hit(&ctx, &h, wd.path()));
+        assert!(not_a_link(wd.path()), "restore_manifest_hit left b.o as a link");
+    }
+
+    /// `b.o -> c.o -> a.o`, where b.o records a.o's bytes and c.o does not:
+    /// removing c.o leaves b.o dangling, and a rebuild would write through it.
+    #[test]
+    fn a_link_left_dangling_by_a_removed_link_is_removed_too() {
+        let declared = ["a.o", "b.o", "c.o"];
+        let b = counting();
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+        let key = crate::cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).unwrap().cloud_key;
+        let link = |to: &str| fake_meta(Some("symlink".into()), 0o755, Some(to.into()), b"");
+        b.inner.insert(artifact_key(&key, 0, "a.o"), b"AAA".to_vec(), fake_meta(None, 0o644, None, b"AAA"));
+        b.inner.insert(artifact_key(&key, 1, "b.o"), Vec::new(), link("c.o"));
+        b.inner.insert(artifact_key(&key, 2, "c.o"), Vec::new(), link("a.o"));
+        b.inner.insert_manifest(key, manifest(&declared, &[("a.o", xxh(b"AAA")), ("b.o", xxh(b"AAA")), ("c.o", xxh(b"CC"))]));
+        let no_link = |wd: &std::path::Path| {
+            ["b.o", "c.o"].iter().all(|p| !std::fs::symlink_metadata(wd.join(p)).is_ok_and(|m| m.file_type().is_symlink()))
+        };
+
+        let wd = tempfile::tempdir().unwrap();
+        assert!(crate::fetch_by_key(&ctx, 1, 2, 3, &[9], &declared, wd.path(), None, false).is_none());
+        assert!(no_link(wd.path()), "fetch_by_key left a link");
+        let h = hit(&b, &declared).ok().unwrap();
+        let wd = tempfile::tempdir().unwrap();
+        assert!(!restore_manifest_hit(&ctx, &h, wd.path()));
+        assert!(no_link(wd.path()), "restore_manifest_hit left a link");
+    }
+
+    /// With no recorded hash only the link check runs, and its own removals
+    /// must not strand a link it already passed: `y -> x/f` reaches `d/f`
+    /// through `x -> d` until `x` (a link to a directory) is removed.
+    #[test]
+    fn a_link_through_a_removed_link_is_removed_too() {
+        let declared = ["y", "x", "d", "d/f"];
+        let b = counting();
+        let ctx = RestoreCtx { backend: &b, recipe_namespace: "ns", declared_outputs: &declared, spread: None };
+        let key = crate::cold_probe(&ctx, 1, 2, 3, &[9], &declared, None, false).unwrap().cloud_key;
+        let link = |to: &str| fake_meta(Some("symlink".into()), 0o755, Some(to.into()), b"");
+        b.inner.insert(artifact_key(&key, 0, "y"), Vec::new(), link("x/f"));
+        b.inner.insert(artifact_key(&key, 1, "x"), Vec::new(), link("d"));
+        b.inner.insert(artifact_key(&key, 2, "d"), Vec::new(), fake_meta(Some("dir".into()), 0o755, None, b""));
+        b.inner.insert(artifact_key(&key, 3, "d/f"), b"F".to_vec(), fake_meta(None, 0o644, None, b"F"));
+
+        let wd = tempfile::tempdir().unwrap();
+        assert!(crate::fetch_by_key(&ctx, 1, 2, 3, &[9], &declared, wd.path(), None, false).is_none());
+        for p in ["x", "y"] {
+            assert!(std::fs::symlink_metadata(wd.path().join(p)).is_err(), "{p} left at the output path");
+        }
+    }
+
+    #[test]
+    fn hash_input_paths_with_prefers_the_prediction_then_the_disk() {
+        let wd = tempfile::tempdir().unwrap();
+        std::fs::write(wd.path().join("on_disk"), b"disk").unwrap();
+        std::fs::write(wd.path().join("both"), b"stale").unwrap();
+        let predicted = |p: &str| (p == "both").then_some(1);
+        let got = hash_input_paths_with(&["on_disk", "both"], wd.path(), predicted).unwrap();
+        let mut want = vec![xxh(b"disk"), 1];
+        want.sort();
+        assert_eq!(got, want);
+        assert!(hash_input_paths_with(&["nowhere"], wd.path(), predicted).is_none());
     }
 }

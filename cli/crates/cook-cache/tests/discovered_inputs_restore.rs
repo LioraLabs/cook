@@ -108,6 +108,7 @@ fn missing_outputs_and_depfile_are_both_restored() {
         backend: &backend,
         recipe_namespace: &recipe_namespace,
         declared_outputs: &["**"],
+        spread: None,
     };
     let di = DiscoveredInputs {
         from: ".cook/deps/a.d".into(),

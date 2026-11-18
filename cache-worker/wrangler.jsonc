@@ -9,5 +9,10 @@
 			"binding": "CACHE",
 			"bucket_name": "cook-cache"
 		}
-	]
+	],
+	// Workers Logs: searchable request history (status, path, zone) without a live `wrangler tail`.
+	"observability": {
+		"enabled": true,
+		"head_sampling_rate": 1
+	}
 }

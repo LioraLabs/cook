@@ -883,7 +883,9 @@ collides with a subcommand.
 `-v/--verbose`, `--color`, `--output auto|plain|json`, `--set KEY=VALUE`
 (repeatable), `--since <ref>` + `--affected`, `--no-prune`, `--no-auto-gc`
 (skip the [`[cache] auto_gc`](#keeping-the-store-in-budget) sweep for this run;
-the over-budget warning still prints), `--no-publish`.
+the over-budget warning still prints), `--no-publish`, `--skip-intermediates`
+(leave on disk only the outputs nothing else in this run consumes; for
+throwaway build directories).
 
 **Tab completion** is served by the `cook` binary itself, so it always matches
 the Cookfile in front of you: it completes your recipes and chores (and config

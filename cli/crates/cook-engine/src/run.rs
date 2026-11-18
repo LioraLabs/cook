@@ -132,6 +132,9 @@ pub struct OutputGlobWarning {
 ///   invocation (`--no-publish` / `COOK_NO_PUBLISH`). Fetch, drift-restore,
 ///   and `pinned` cold-fetch are unaffected. Combined with `[cloud] publish`
 ///   in `build_cache_ctx` to compute `CacheContext::publish_enabled`.
+/// * `skip_intermediates` - When true (`--skip-intermediates`), the warm walk
+///   does not download the outputs of units whose every dependent it also
+///   served (see `CacheContext::skip_intermediates`).
 /// * `on_event` - Callback invoked for each engine event (progress, errors,
 ///   etc.). The terminating [`EngineEvent::Finished`] event is emitted here
 ///   automatically; callers do not need to send one themselves.
@@ -145,6 +148,7 @@ pub fn run<F>(
     no_prune: bool,
     no_publish: bool,
     replay_logs: bool,
+    skip_intermediates: bool,
     failed_puts: Arc<cook_cache::cache_ctx::FailedPuts>,
     on_event: F,
 ) -> Result<RunResult, EngineError>
@@ -163,12 +167,14 @@ where
         }
     };
     Arc::make_mut(&mut cache_ctx).replay_logs = replay_logs;
+    Arc::make_mut(&mut cache_ctx).skip_intermediates = skip_intermediates;
     // Checked here, once per run, not where contexts are built: one invocation
     // builds several (register, run), and a serve loop runs many times. The
     // build goes on: a failed lookup is a miss and a failed upload is dropped,
     // so the wording promises no more than that. `e` carries the status and
-    // server body, never the token.
-    if let Err(e) = cache_ctx.backend.health() {
+    // server body, never the token. `[cloud] health_check = false` skips it.
+    let health = cache_ctx.cloud_config.cloud.health_check.then(|| cache_ctx.backend.health());
+    if let Some(Err(e)) = health {
         tracing::warn!(
             "cache store unavailable ({e}); building anyway: lookups that fail are misses, uploads that fail are dropped"
         );
@@ -810,6 +816,7 @@ pub(crate) fn build_cache_ctx_with(
         project_id,
         publish_enabled,
         replay_logs: false,
+        skip_intermediates: false,
     }))
 }
 

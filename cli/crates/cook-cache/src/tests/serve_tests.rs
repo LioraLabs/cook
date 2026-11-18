@@ -582,6 +582,7 @@ fn manifest_for(k: &CloudKey) -> DeterminantManifest {
         env_contribution: 0x2222,
         seal_contribution: 0x3333,
         inputs: [("src/a.c".to_string(), 0xAABB_u64)].into(),
+        output_hashes: Default::default(),
         output_paths: vec!["build/a.o".into()],
         empty_dir_outputs: vec!["build/empty".into()],
         consulted_env: Default::default(),

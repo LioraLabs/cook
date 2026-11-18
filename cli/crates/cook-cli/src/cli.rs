@@ -109,6 +109,16 @@ pub struct Globals {
     /// in a separate checkout / `.cook`.
     #[arg(long = "no-publish", global = true)]
     pub no_publish: bool,
+
+    /// Leave on disk only the outputs nothing else in this run consumes (the
+    /// final units'); intermediates the shared store can vouch for are not
+    /// downloaded. For a throwaway build directory where only those final
+    /// outputs are used. "Consumes" is within this invocation: `cook a b` with
+    /// b consuming a does not keep a's outputs. Neither the skipped units nor
+    /// the final unit that consumes them gets a local record, so a later run
+    /// fetches again.
+    #[arg(long = "skip-intermediates", global = true)]
+    pub skip_intermediates: bool,
 }
 
 #[derive(clap::Args, Debug, Clone)]

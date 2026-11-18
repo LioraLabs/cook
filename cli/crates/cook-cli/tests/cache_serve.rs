@@ -1016,3 +1016,139 @@ fn a_root_marker_unit_is_a_shared_hit_in_the_checkout_that_published_it() {
     assert_eq!(runs(&a, "build.runlog"), 1, "restored from the store, not rebuilt");
     assert!(a.join("dist/a.js").is_file());
 }
+
+/// Stops the server and returns its request log, one line per request.
+fn stop(mut served: Served, log: std::thread::JoinHandle<String>) -> String {
+    served.0.kill().unwrap();
+    wait_exit(&mut served.0, Duration::from_secs(5));
+    log.join().unwrap()
+}
+
+#[test]
+fn health_check_false_skips_the_runs_health_probe() {
+    let tmp = TempDir::new().unwrap();
+    let (served, addr, log) = start(&tmp);
+    let a = checkout(&tmp, "a", &addr, CP_UNIT, true);
+    run_in(&tmp, &a, &["build"]);
+    let mut cfg = std::fs::read_to_string(a.join(".cook/cloud.toml")).unwrap();
+    cfg.push_str("health_check = false\n");
+    std::fs::write(a.join(".cook/cloud.toml"), cfg).unwrap();
+    std::fs::write(a.join("src/in.txt"), "changed\n").unwrap();
+    run_in(&tmp, &a, &["build"]);
+    let log = stop(served, log);
+    assert_eq!(lines_containing(&log, "GET /v1/health").len(), 1, "only the first run probes:\n{log}");
+}
+
+#[test]
+fn a_run_whose_hits_the_store_served_sends_no_backfill_query() {
+    let tmp = TempDir::new().unwrap();
+    let (served, addr, log) = start(&tmp);
+    let a = checkout(&tmp, "a", &addr, THREE_UNITS, true);
+    run_in(&tmp, &a, &["build"]);
+    let b = checkout(&tmp, "b", &addr, THREE_UNITS, true);
+    run_in(&tmp, &b, &["build"]);
+    assert!(b.join("c.txt").is_file(), "B restores from the store");
+    let log = stop(served, log);
+    assert!(lines_containing(&log, "batch_query").is_empty(), "nothing to backfill, nothing asked:\n{log}");
+}
+
+#[test]
+fn a_fresh_checkout_reads_every_manifest_before_any_artifact_and_a_second_build_reads_none() {
+    const COOKFILE: &str = "recipe build\n    gather \"src/*.s\"\n    cook \"out/$<in.stem>.o\" { cp $<in> $<out> }\n    cook \"out/game.bin\" { cat $<in> > $<out> }\n";
+    let tmp = TempDir::new().unwrap();
+    let store = tmp.path().join("store");
+    let sources = |wd: &std::path::Path| {
+        for (n, body) in [("a", "one\n"), ("b", "two\n"), ("c", "three\n")] {
+            std::fs::write(wd.join(format!("src/{n}.s")), body).unwrap();
+        }
+    };
+    // One server per phase (same store), so each phase's request log stands alone.
+    let phase = |wd: &std::path::Path| {
+        let (served, addr, log) = start(&tmp);
+        let cfg = wd.join(".cook/cloud.toml");
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        let old = text.split("endpoint = \"http://").nth(1).unwrap().split('"').next().unwrap().to_string();
+        std::fs::write(&cfg, text.replace(&old, &addr)).unwrap();
+        run_in(&tmp, wd, &["build"]);
+        stop(served, log)
+    };
+    let a = checkout(&tmp, "a", "127.0.0.1:1", COOKFILE, true);
+    sources(&a);
+    phase(&a);
+    assert!(!manifests_in(&store).is_empty(), "A published");
+
+    let b = checkout(&tmp, "b", "127.0.0.1:1", COOKFILE, true);
+    sources(&b);
+    let warm = phase(&b);
+    let at = |log: &str, needle: &str| -> Vec<usize> {
+        log.lines().enumerate().filter(|(_, l)| l.contains(needle)).map(|(i, _)| i).collect()
+    };
+    let (manifests, artifacts) = (at(&warm, "GET /v1/manifests/"), at(&warm, "GET /v1/artifacts/"));
+    assert_eq!((manifests.len(), artifacts.len()), (4, 4), "one read per unit and per output:\n{warm}");
+    assert!(manifests.iter().max() < artifacts.iter().min(), "manifests all precede artifacts:\n{warm}");
+
+    let second = phase(&b);
+    assert!(at(&second, "GET /v1/manifests/").is_empty() && at(&second, "GET /v1/artifacts/").is_empty(), "served locally:\n{second}");
+}
+
+// ── --skip-intermediates (COOK-651) ──────────────────────────────────────────
+
+/// Two step groups: `mid` feeds `final`, which nothing else consumes.
+const CHAIN: &str = r#"recipe build
+    cook.step_group(function() cook.add_unit({ name = "mid", inputs = { "src/in.txt" }, outputs = { "out/mid.txt" }, command = "mkdir -p out && cp src/in.txt out/mid.txt" }) end)
+    cook.step_group(function() cook.add_unit({ name = "final", inputs = { "out/mid.txt" }, outputs = { "out/final.txt" }, command = "cp out/mid.txt out/final.txt" }) end)
+"#;
+
+#[test]
+fn skip_intermediates_leaves_only_the_final_output_and_a_later_plain_run_restores_the_rest() {
+    let tmp = TempDir::new().unwrap();
+    let (_served, addr, _log) = start(&tmp);
+    let a = checkout(&tmp, "a", &addr, CHAIN, true);
+    run_in(&tmp, &a, &["build"]);
+
+    let b = checkout(&tmp, "b", &addr, CHAIN, true);
+    run_in(&tmp, &b, &["--skip-intermediates", "build"]);
+    assert!(!b.join("out/mid.txt").exists(), "the intermediate was not downloaded");
+    assert_eq!(std::fs::read(b.join("out/final.txt")).unwrap(), std::fs::read(a.join("out/final.txt")).unwrap());
+
+    run_in(&tmp, &b, &["build"]);
+    assert_eq!(std::fs::read(b.join("out/mid.txt")).unwrap(), std::fs::read(a.join("out/mid.txt")).unwrap());
+    assert_eq!(std::fs::read(b.join("out/final.txt")).unwrap(), std::fs::read(a.join("out/final.txt")).unwrap());
+}
+
+// ── tampered artifacts ───────────────────────────────────────────────────────
+
+/// A token holder replaces a published artifact's bytes and, with them, the
+/// sidecar hash the store serves them by. Only the manifest's recorded hash
+/// tells: the walk and then the ordinary fetch both refuse the bytes, and B
+/// runs the real build.
+#[test]
+fn a_rewritten_artifact_is_a_miss_and_the_real_build_runs() {
+    let tmp = TempDir::new().unwrap();
+    let (_served, addr, _log) = start(&tmp);
+    let store = tmp.path().join("store");
+    let a = checkout(&tmp, "a", &addr, CP_UNIT, true);
+    run_in(&tmp, &a, &["build"]);
+
+    let path = manifests_in(&store).into_iter().next().expect("A published a manifest");
+    let m: cook_engine::cook_cache::DeterminantManifest = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let key: [u8; 32] = std::array::from_fn(|i| u8::from_str_radix(&m.key[2 * i..2 * i + 2], 16).unwrap());
+    let artifact = cook_engine::cook_cache::artifact_key(&key, 0, "out.txt");
+    let stem: String = artifact.iter().map(|b| format!("{b:02x}")).skip(1).collect();
+    for e in walkdir::WalkDir::new(&store).into_iter().flatten() {
+        let name = e.file_name().to_string_lossy();
+        if name == stem || name == format!("{stem}.meta.json") {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+    let mut forged = ArtifactMeta { recipe_namespace: m.recipe_namespace.clone(), output_path: "out.txt".into(), ..meta() };
+    client(&addr, TOKEN).put(&artifact, &mut &b"evil\n"[..], &mut forged).unwrap();
+
+    let b = checkout(&tmp, "b", &addr, CP_UNIT, true);
+    let why = run_in(&tmp, &b, &["why", "build", "--level", "unit", "--format", "json"]);
+    let why = String::from_utf8_lossy(&why.stdout);
+    assert!(why.contains("shared_miss") && !why.contains("shared_hit"), "cook why agrees:\n{why}");
+    let out = run_in(&tmp, &b, &["build"]);
+    assert_eq!(std::fs::read_to_string(b.join("out.txt")).unwrap(), "src-content\n");
+    assert_eq!(runs(&b, "build.runlog"), 1, "B ran the real build:\n{}", stderr_of(&out));
+}

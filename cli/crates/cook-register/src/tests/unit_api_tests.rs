@@ -53,6 +53,7 @@ fn fake_cache_ctx() -> std::sync::Arc<cook_cache::cache_ctx::CacheContext> {
             project_id: "test-project".to_string(),
         publish_enabled: true,
         replay_logs: false,
+        skip_intermediates: false,
     })
 }
 

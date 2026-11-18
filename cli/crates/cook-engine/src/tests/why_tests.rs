@@ -9,6 +9,7 @@ fn manifest(cmd: u64) -> DeterminantManifest {
         env_contribution: 7,
         seal_contribution: 9,
         inputs: BTreeMap::from([("src/a.c".into(), 100u64)]),
+        output_hashes: Default::default(),
         output_paths: vec!["build/a.o".into()],
         empty_dir_outputs: Vec::new(),
         consulted_env: BTreeMap::from([("CC".into(), "gcc".into())]),

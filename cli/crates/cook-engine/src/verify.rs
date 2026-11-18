@@ -419,6 +419,7 @@ pub fn verify_cache(
         /*no_prune*/ false,
         /*no_publish*/ true,
         /*replay_logs*/ false,
+        /*skip_intermediates*/ false,
         failed_puts,
         |_e| {},
     )

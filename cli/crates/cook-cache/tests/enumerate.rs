@@ -299,6 +299,7 @@ fn a_manifest() -> cook_cache::backend::DeterminantManifest {
         env_contribution: 0,
         seal_contribution: 0,
         inputs: Default::default(),
+        output_hashes: Default::default(),
         output_paths: vec!["out".into()],
         empty_dir_outputs: Vec::new(),
         consulted_env: Default::default(),

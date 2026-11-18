@@ -137,6 +137,7 @@ fn seed_backend(backend: &LocalBackend, dep_h_bytes: &[u8]) {
                 env_contribution: ENV_CONTRIB,
                 seal_contribution: SEAL_CONTRIB,
                 inputs: Default::default(),
+                output_hashes: Default::default(),
                 output_paths: vec!["build/main.o".to_string()],
                 empty_dir_outputs: vec![],
                 consulted_env: Default::default(),
@@ -192,6 +193,7 @@ fn cold_fetch_shares_depfile_unit_across_fleet() {
         backend: &backend,
         recipe_namespace: RECIPE_NS,
         declared_outputs: &["build/main.o"],
+        spread: None,
     };
 
     // `from` path need not exist — `fetch_by_key` only tests `discovered_inputs.is_some()`
@@ -260,6 +262,7 @@ fn cold_fetch_safe_miss_when_header_differs() {
         backend: &backend,
         recipe_namespace: RECIPE_NS,
         declared_outputs: &["build/main.o"],
+        spread: None,
     };
     let di = DiscoveredInputs {
         from: ".cook/deps/main.d".to_string(),
@@ -305,7 +308,7 @@ fn a_depfile_unit_without_its_manifest_is_a_miss() {
     std::fs::create_dir_all(wd.join("src")).unwrap();
     std::fs::write(wd.join("src/main.c"), MAIN_C_BYTES).unwrap();
     std::fs::write(wd.join("src/dep.h"), DEP_H_BYTES_PRODUCER).unwrap();
-    let ctx = RestoreCtx { backend: &backend, recipe_namespace: RECIPE_NS, declared_outputs: &["build/main.o"] };
+    let ctx = RestoreCtx { backend: &backend, recipe_namespace: RECIPE_NS, declared_outputs: &["build/main.o"], spread: None };
     let di = DiscoveredInputs { from: DEPFILE.to_string(), format: "make".to_string() };
     let hashes = vec![xxhash_rust::xxh3::xxh3_64(MAIN_C_BYTES)];
     let got = fetch_by_key(&ctx, CMD_HASH, ENV_CONTRIB, SEAL_CONTRIB, &hashes, &["build/main.o"], wd, Some(&di), false);

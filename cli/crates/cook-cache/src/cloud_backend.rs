@@ -40,6 +40,10 @@ use crate::backend::{
     DeterminantManifest,
 };
 
+/// The number of shared-store requests a publish or a lookup runs at once, and the idle
+/// connections the client keeps per host so they are reused.
+pub const MAX_IN_FLIGHT: usize = 8;
+
 /// Sync HTTP client implementing `CacheBackend` against a remote artifact
 /// server (Cook Cloud). Constructed once per build; thread-safe via
 /// `ureq::Agent`'s internal pool.
@@ -67,6 +71,8 @@ impl CloudBackend {
         let endpoint = endpoint.trim_end_matches('/').to_string();
         let client = ureq::AgentBuilder::new()
             .timeout(config.timeout)
+            .max_idle_connections(MAX_IN_FLIGHT)
+            .max_idle_connections_per_host(MAX_IN_FLIGHT)
             .build();
         Self {
             endpoint,
@@ -95,6 +101,42 @@ impl CloudBackend {
     /// Compose the URL for the batch_query endpoint.
     fn batch_query_url(&self) -> String {
         format!("{}/v1/artifacts/batch_query", self.endpoint)
+    }
+
+    /// One request for at most [`MAX_BATCH_QUERY_KEYS`] keys.
+    fn batch_query_chunk(&self, keys: &[CloudKey]) -> BackendResult<BTreeSet<CloudKey>> {
+        let url = self.batch_query_url();
+        let auth = self.auth_header();
+        let hex_keys: Vec<String> = keys.iter().map(hex::encode).collect();
+        retry_loop(&self.config, || {
+            let req = self
+                .client
+                .post(&url)
+                .set("Authorization", &auth)
+                .set("Content-Type", "application/json");
+            let body = BatchQueryRequest {
+                keys: hex_keys.iter().map(|s| s.as_str()).collect(),
+            };
+            let response = req
+                .send_json(serde_json::to_value(&body).map_err(|e| {
+                    BackendError::Other(format!("serialize batch_query body: {e}"))
+                })?)
+                .map_err(|e| map_ureq_error(e, "batch_query"))?;
+            let parsed: BatchQueryResponse = response
+                .into_json()
+                .map_err(|e| BackendError::Other(format!("parse batch_query response: {e}")))?;
+            let mut out: BTreeSet<CloudKey> = BTreeSet::new();
+            for s in parsed.present {
+                let mut k = [0u8; 32];
+                hex::decode_to_slice(&s, &mut k).map_err(|e| {
+                    BackendError::Other(format!(
+                        "batch_query response: present[*] not 64-char hex: {e}"
+                    ))
+                })?;
+                out.insert(k);
+            }
+            Ok(out)
+        })
     }
 
     /// Compose the URL for the health endpoint.
@@ -268,6 +310,9 @@ where
     }
 }
 
+/// Keys per `batch_query` request; mirrors the cache worker's `MAX_QUERY_KEYS` (cache-worker/src/index.js).
+pub const MAX_BATCH_QUERY_KEYS: usize = 1000;
+
 // ─── batch_query JSON shapes ───────────────────────────────────────────────
 
 #[derive(Serialize)]
@@ -413,38 +458,11 @@ pub(crate) fn meta_from_headers<'a>(
 
 impl CacheBackend for CloudBackend {
     fn batch_query(&self, keys: &[CloudKey]) -> BackendResult<BTreeSet<CloudKey>> {
-        let url = self.batch_query_url();
-        let auth = self.auth_header();
-        let hex_keys: Vec<String> = keys.iter().map(hex::encode).collect();
-        retry_loop(&self.config, || {
-            let req = self
-                .client
-                .post(&url)
-                .set("Authorization", &auth)
-                .set("Content-Type", "application/json");
-            let body = BatchQueryRequest {
-                keys: hex_keys.iter().map(|s| s.as_str()).collect(),
-            };
-            let response = req
-                .send_json(serde_json::to_value(&body).map_err(|e| {
-                    BackendError::Other(format!("serialize batch_query body: {e}"))
-                })?)
-                .map_err(|e| map_ureq_error(e, "batch_query"))?;
-            let parsed: BatchQueryResponse = response
-                .into_json()
-                .map_err(|e| BackendError::Other(format!("parse batch_query response: {e}")))?;
-            let mut out: BTreeSet<CloudKey> = BTreeSet::new();
-            for s in parsed.present {
-                let mut k = [0u8; 32];
-                hex::decode_to_slice(&s, &mut k).map_err(|e| {
-                    BackendError::Other(format!(
-                        "batch_query response: present[*] not 64-char hex: {e}"
-                    ))
-                })?;
-                out.insert(k);
-            }
-            Ok(out)
-        })
+        let mut out = BTreeSet::new();
+        for chunk in keys.chunks(MAX_BATCH_QUERY_KEYS) {
+            out.extend(self.batch_query_chunk(chunk)?);
+        }
+        Ok(out)
     }
 
     fn get(&self, key: &CloudKey) -> BackendResult<Option<Box<dyn Read + Send>>> {

@@ -48,8 +48,8 @@ pub use depfile::{DepfileError, parse_make_depfile};
 // consumers used.
 pub use cas_backend::{BackendConfig, BackendError, BackendResult, CacheBackend};
 pub use check::{
-    FetchOutcome, RebuildReason, RebuildResult, RestoreCtx, fetch_by_key, fetch_observation,
-    hash_env, hash_file, hash_input_paths, hash_reader, manifest_outputs, needs_rebuild_cook, no_link_on_the_way,
+    caller_list_is_fixed, cold_probe, ColdProbe, FetchOutcome, RebuildReason, RebuildResult, RestoreCtx, Spread, fetch_by_key, fetch_observation,
+    hash_env, hash_file, hash_input_paths, hash_input_paths_with, hash_reader, manifest_hit, manifest_outputs, ManifestMiss, restore_manifest_hit, ManifestHit, needs_rebuild_cook, no_link_on_the_way,
     read_discovered_input_sets, read_module_input_sets, restorable, restore_list, shared_observation,
     stat_mtime,
 };
