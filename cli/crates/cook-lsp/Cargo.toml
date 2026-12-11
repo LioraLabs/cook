@@ -1,0 +1,13 @@
+[package]
+name = "cook-lsp"
+version.workspace = true
+edition = "2021"
+description = "Language server for Cookfiles: diagnostics, navigation and semantic highlighting over stdio"
+
+[dependencies]
+cook-lang = { path = "../cook-lang" }
+cook-contracts = { path = "../cook-contracts" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

@@ -1879,6 +1879,20 @@ pub fn warn_if_builtin_shadows_recipe(globals: &Globals) {
 /// blocks — no recipe body runs and no probes fire. The previous AST-walk
 /// only saw `parsed.cookfile.recipes` / `parsed.cookfile.chores`, missing
 /// every dynamically-registered recipe.
+/// One `cook menu --output json` entry. Written by `cmd_menu` and read back by
+/// `cook lsp`'s registry through this same type, so the two cannot drift.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct MenuEntry {
+    pub name: String,
+    pub kind: cook_contracts::registration::RecipeKind,
+    pub description: Option<String>,
+    /// As the text listing renders them: `who="world"`.
+    pub params: Vec<String>,
+    pub requires: Vec<String>,
+    /// The module function that minted it, when it said (`cook_pnpm.task`).
+    pub origin: Option<String>,
+}
+
 pub fn cmd_menu(globals: &Globals) -> Result<(), CookError> {
     let workspace = load_workspace(globals)?;
     let cache_ctx =
@@ -1893,6 +1907,24 @@ pub fn cmd_menu(globals: &Globals) -> Result<(), CookError> {
     )
     .map_err(pipeline_error_to_cook_error)?;
     warn_if_invoked_builtin_is_registered(names.iter().map(|r| (r.name.as_str(), &r.kind)));
+
+    // `--output json`: the same entries for tools (editors, `cook lsp`), which
+    // otherwise scrape the columns below.
+    if matches!(crate::progress::OutputMode::from_globals(globals), crate::progress::OutputMode::Json) {
+        let entries: Vec<MenuEntry> = names
+            .iter()
+            .map(|r| MenuEntry {
+                name: r.name.clone(),
+                kind: r.kind,
+                description: r.description.clone(),
+                params: r.params.iter().map(|p| p.display_token()).collect(),
+                requires: r.requires.clone(),
+                origin: r.origin.clone(),
+            })
+            .collect();
+        println!("{}", serde_json::to_string(&entries).map_err(|e| CookError::Other(e.to_string()))?);
+        return Ok(());
+    }
 
     // Pass 1: render `{name}{suffix}` per entry.
     let rendered: Vec<(String, &cook_contracts::registration::RegisteredRecipePub)> = names

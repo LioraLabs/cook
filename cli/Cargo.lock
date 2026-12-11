@@ -410,6 +410,7 @@ dependencies = [
  "cook-graph",
  "cook-lang",
  "cook-logs",
+ "cook-lsp",
  "cook-modules",
  "cook-plan",
  "cook-progress",
@@ -538,6 +539,16 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "unicode-width",
+]
+
+[[package]]
+name = "cook-lsp"
+version = "0.19.0"
+dependencies = [
+ "cook-contracts",
+ "cook-lang",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

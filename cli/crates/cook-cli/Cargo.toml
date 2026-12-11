@@ -35,6 +35,9 @@ cook-modules = { path = "../cook-modules" }
 # those crates are `mechanism` in the stratum table, and the edge would be
 # sideways.
 cook-cookfile = { path = "../cook-cookfile" }
+# `cook lsp`. The server is its own crate; this one hands it the one thing it
+# cannot do itself, registering a workspace (see src/lsp.rs).
+cook-lsp = { path = "../cook-lsp" }
 
 # `string` lets runtime-discovered recipe names be injected as clap
 # subcommands for completion; without it a subcommand name must be &'static str.

@@ -603,3 +603,25 @@ fn qualified_imported_recipe_does_not_collide_with_builtin() {
         "qualified alias.menu must not collide with bare menu",
     );
 }
+
+/// `--output json` lists the same entries for tools to read without scraping
+/// columns: kind, description, params as the text listing renders them, deps.
+#[test]
+fn menu_output_json_lists_entries_as_data() {
+    let tmp = TempDir::new().expect("tempdir");
+    write_cookfile(
+        tmp.path(),
+        "# Says hi.\nrecipe hello\n    cook \"h.txt\" { echo hi > $<out> }\n\n\
+         chore greet caller who=\"world\": hello\n    echo \"$<who>\"\n",
+    );
+    let out = run_cook(tmp.path(), &["menu", "--output", "json"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let entries: serde_json::Value = serde_json::from_slice(&out.stdout).expect("stdout is JSON");
+    assert_eq!(
+        entries,
+        serde_json::json!([
+            { "name": "hello", "kind": "recipe", "description": "Says hi.", "params": [], "requires": [], "origin": null },
+            { "name": "greet", "kind": "chore", "description": null, "params": ["caller", "who=\"world\""], "requires": ["hello"], "origin": null }
+        ])
+    );
+}
