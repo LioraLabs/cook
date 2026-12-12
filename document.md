@@ -858,7 +858,7 @@ collides with a subcommand.
 |---|---|
 | `cook` / `cook <recipe> [preset]` | run a recipe (default `build`), optionally with a config `@preset` |
 | `cook init` | scaffold a starter Cookfile and `.gitignore` |
-| `cook menu` / `cook list` | list recipes and chores, with each chore's parameters |
+| `cook menu` / `cook list` | list recipes and chores, with each chore's parameters (`--output json` for tools) |
 | `cook test [scope]` | run tests (`--filter`, `--fail-fast`, `--rerun-failed`, `--report-json`, `--report-junit`) |
 | `cook serve [recipe]` | watch gather and re-run on change |
 
@@ -873,6 +873,17 @@ collides with a subcommand.
 | `cook logs [id]` | browse the per-build log archive (`-n N` for the Nth most recent, `--last-failed`) |
 | `cook emit-lua` | print the Lua a Cookfile compiles to |
 | `cook affected --since=<ref>` | list recipes whose inputs changed since a git ref (`--recipe`, `--json`) |
+
+**Editors**
+
+`cook lsp` is a language server for Cookfiles on stdin/stdout; point your
+editor's LSP client at it for the `Cookfile` file type. It reports parse errors
+as you type and, once a save has registered the workspace, deps that name no
+recipe (which `cook menu` lists happily and a run then rejects). Go to
+definition and find references follow deps and `$<...>` placeholders across
+`import`s, and a recipe a module mints (`pnpm:ui:build`) jumps to the register
+call that minted it. Hover, document symbols, completion and semantic
+highlighting come with it.
 
 **Modules**
 

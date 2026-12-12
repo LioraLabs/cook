@@ -824,6 +824,7 @@ const STRATA: [(&str, &[&str]); 6] = [
             "cook-lua-stdlib",
             "cook-graph",
             "cook-logs",
+            "cook-lsp",
         ],
     ),
     ("execution", &["cook-execute", "cook-register"]),

@@ -8,6 +8,7 @@ mod cli;
 mod completion;
 mod error;
 mod iso8601;
+mod lsp;
 mod pipeline;
 mod progress;
 mod test_reporter;
@@ -85,7 +86,11 @@ fn apply_entry_discovery(cli: &mut Cli, file_explicit: bool) -> Result<(), CookE
                 cmd: crate::cli::CacheCmd::Gc(crate::cli::CacheGcArgs { store: Some(_), .. })
             }))
     );
-    if file_explicit || serves_store || matches!(cli.cmd, Some(Cmd::Init) | Some(Cmd::Modules(_))) {
+    // `cook lsp` serves every Cookfile its editor opens, not the one above cwd.
+    if file_explicit
+        || serves_store
+        || matches!(cli.cmd, Some(Cmd::Init) | Some(Cmd::Modules(_)) | Some(Cmd::Lsp))
+    {
         return Ok(());
     }
     if cli.globals.file.is_file() {
@@ -170,6 +175,7 @@ fn dispatch(cli: Cli) -> Result<(), CookError> {
             cmd_serve(&globals, recipe, args.config.as_deref())
         }
         Some(Cmd::EmitLua) => cmd_emit_lua(&globals),
+        Some(Cmd::Lsp) => lsp::cmd_lsp(),
         Some(Cmd::Affected(args)) => cmd_affected(&globals, &args),
         Some(Cmd::Audit(mut args)) => {
             // Same `@PRESET` handling as `why`: neither flows through `partition_argv`.

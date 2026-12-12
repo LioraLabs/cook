@@ -195,6 +195,12 @@ pub enum Cmd {
     /// current findings there and `--baseline --prune` replaces them. Linux only; needs `strace` and user namespaces.
     Audit(AuditArgs),
 
+    /// Serve the language server protocol for Cookfiles on stdin/stdout:
+    /// parse and registration diagnostics, go to definition, references,
+    /// hover, symbols, completion and semantic highlighting. Editors start it;
+    /// people rarely do.
+    Lsp,
+
     /// Run a recipe by name. Captured for any first positional that does not
     /// match a reserved subcommand. The first element is the recipe name
     /// (with a leading `+` stripped if present); the optional second element
@@ -218,6 +224,7 @@ impl Cmd {
             Cmd::Affected(_) => Some("affected"),
             Cmd::Why(_) => Some("why"),
             Cmd::Audit(_) => Some("audit"),
+            Cmd::Lsp => Some("lsp"),
             Cmd::Recipe(_) => None,
         }
     }
@@ -257,6 +264,7 @@ impl Cmd {
             | Cmd::Modules(_)
             | Cmd::Logs(_)
             | Cmd::EmitLua
+            | Cmd::Lsp
             | Cmd::Recipe(_) => None,
         }
     }

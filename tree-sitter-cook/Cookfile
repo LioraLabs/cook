@@ -123,9 +123,11 @@ recipe rust: generate
 recipe check-generated: ts-cli-pinned
     test { scripts/check-generated.sh }
 
+# `var.NVIM_SITE` is a cook variable, not an environment variable (CS-0164):
+# the body reads it as `$<var.NVIM_SITE>` and hands it to the scripts.
 chore nvim-install: parser-lib
-    mkdir -p $NVIM_SITE/parser
-    cp $<parser-lib> $NVIM_SITE/parser/cook.so
-    echo "installed parser → $NVIM_SITE/parser/cook.so"
-    bash scripts/clean-stale-nvim-parsers.sh
-    bash scripts/install-nvim-queries.sh
+    mkdir -p $<var.NVIM_SITE>/parser
+    cp $<parser-lib> $<var.NVIM_SITE>/parser/cook.so
+    echo "installed parser → $<var.NVIM_SITE>/parser/cook.so"
+    NVIM_SITE=$<var.NVIM_SITE> bash scripts/clean-stale-nvim-parsers.sh
+    NVIM_SITE=$<var.NVIM_SITE> bash scripts/install-nvim-queries.sh
