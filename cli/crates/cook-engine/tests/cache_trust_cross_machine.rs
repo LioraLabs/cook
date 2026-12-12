@@ -23,10 +23,14 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 fn cook_binary() -> std::path::PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop();
-    path.pop();
-    path.push("cook");
+    // The profile directory holding `cook`: since cargo 1.100 a test runs from
+    // `target/debug/build/<pkg>/<hash>/out/`, not `target/debug/deps/`.
+    let path = std::env::current_exe()
+        .unwrap()
+        .ancestors()
+        .map(|dir| dir.join("cook"))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_default();
     assert!(
         path.exists(),
         "cook binary not found at {} — run `cargo build --bin cook` first",

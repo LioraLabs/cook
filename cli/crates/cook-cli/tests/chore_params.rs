@@ -11,10 +11,7 @@ use std::process::Command;
 use tempfile::TempDir;
 
 fn cook_binary() -> std::path::PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // deps → debug (or release)
-    path.pop(); // debug → target
-    path.push("cook");
+    let path = std::path::PathBuf::from(env!("CARGO_BIN_EXE_cook"));
     if !path.exists() {
         panic!(
             "cook binary not found at {} — run `cargo build --bin cook` first",

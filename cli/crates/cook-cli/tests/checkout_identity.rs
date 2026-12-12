@@ -12,10 +12,7 @@ use std::process::Command;
 use tempfile::tempdir;
 
 fn cook_binary() -> std::path::PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop();
-    path.pop();
-    path.push("cook");
+    let path = std::path::PathBuf::from(env!("CARGO_BIN_EXE_cook"));
     assert!(path.exists(), "cook binary not found — cargo build --bin cook");
     path
 }
