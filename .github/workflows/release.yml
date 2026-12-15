@@ -51,7 +51,7 @@ jobs:
             runner: macos-15-intel
           - os: darwin
             arch: arm64
-            runner: macos-14
+            runner: macos-15
 
     steps:
       # Must precede checkout: without git, actions/checkout silently falls back
